@@ -1,3 +1,4 @@
+import {authorStorage} from '../src/utils/authorStorage';
 import { dom } from './dom';
 import { test, beforeEach, afterEach, mock } from 'node:test';
 import assert from 'node:assert/strict';
@@ -1908,4 +1909,12 @@ test('headless daily sync reuses binding and history, writes only the fixed bran
 test('project daily participation survives settings save and reload without changing its branch or history',async()=>{
  await enterWorkbench();await click('编辑备注与描述');const field=document.querySelector<HTMLInputElement>('[aria-label="此项目参与每日任务"]')!;assert.ok(field.checked);await act(async()=>field.click());await click('保存修改');await waitFor(()=>storedProjects()[0].dailySync===false);
  const saved=storedProjects()[0];assert.equal(saved.branch,'develop');assert.equal(saved.backups[0].commitSha,'v1');await reloadProject(saved);await enterWorkbench();await click('编辑备注与描述');assert.equal(document.querySelector<HTMLInputElement>('[aria-label="此项目参与每日任务"]')!.checked,false);
+});
+
+
+test('author discovery hands selected default-branch links to the existing batch import without changing project targets',async()=>{
+ const author={id:987,login:'source',type:'User' as const,remark:'测试作者',tags:['工具'],nextPage:2,complete:true,count:2,baselineIds:[],seenIds:[42,43],newIds:[42,43]};
+ await authorStorage.page(author,[{authorId:987,id:42,owner:'source',name:'project',url:'https://github.com/source/project',description:'existing',branch:'develop',fork:false,archived:false,language:'TypeScript',updatedAt:''},{authorId:987,id:43,owner:'source',name:'other',url:'https://github.com/source/other',description:'new',branch:'main',fork:false,archived:false,language:'',updatedAt:''}]);
+ try{await click('作者仓库');await waitFor(()=>document.querySelectorAll('[aria-label^="作者仓库 source/"]').length===2);await click('一键选择未导入');await click('导入选中链接');const field=document.querySelector<HTMLTextAreaElement>('[aria-label="批量仓库链接"]')!;assert.equal(field.value,'https://github.com/source/other');assert.equal(storedProjects().length,1);assert.equal(storedProjects()[0].repo,'project');assert.ok(!requests.some(r=>r.payload));await click('关闭');await click('选择全部筛选结果');await click('导入选中链接');assert.equal(document.querySelector<HTMLTextAreaElement>('[aria-label="批量仓库链接"]')!.value.split('\n').length,2);}
+ finally{await authorStorage.remove(987);}
 });

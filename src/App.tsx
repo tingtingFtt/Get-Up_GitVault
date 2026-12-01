@@ -1,3 +1,4 @@
+import AuthorRepositories from './components/AuthorRepositories';
 import DailySyncSettings from './components/DailySyncSettings';
 import {dailyWorker,dailyUiSuspended,hasDailyScheduler,dailyPlugin,runDailyProjects,type DailySettings} from './utils/dailySync';
 import {appReady,diagnosticReport} from './utils/diagnostics';
@@ -219,7 +220,7 @@ export default function App() {
   const [testMsg, setTestMsg] = useState('');
 
   // Responsive views: 'dashboard' | 'projects' | 'workbench'
-  const [currentView, setCurrentView] = useState<'dashboard' | 'projects' | 'workbench'>('dashboard');
+  const [currentView, setCurrentView] = useState<'dashboard' | 'projects' | 'workbench' | 'authors'>('dashboard');
   const [activeRepoId, setActiveRepoId] = useState<string | null>(null);
 
   // Search & Filter (Projects and Dashboard)
@@ -455,7 +456,8 @@ export default function App() {
   const globalTokenRef=useRef(globalToken);globalTokenRef.current=globalToken;
   const statusBackground=useRef<AbortController | null>(null);
   const statusBackgroundActive=useRef(false);
-  const statusMutating=useRef(false);statusMutating.current=isLoading||importLock.current||batchTaskLock.current||batchUploadLock.current;
+  const [authorBusy,setAuthorBusy]=useState(false);
+  const statusMutating=useRef(false);statusMutating.current=isLoading||authorBusy||importLock.current||batchTaskLock.current||batchUploadLock.current;
 
   const fileRequest = useRef(0);
   const [visibleFileCount, setVisibleFileCount] = useState(150);
@@ -818,6 +820,7 @@ export default function App() {
         close?.click(); return;
       }
       if (currentView === 'workbench') { setCurrentView('projects'); setActiveRepoId(null); return; }
+      if (currentView === 'authors') { setCurrentView('projects'); return; }
       if (currentView === 'projects') { setCurrentView('dashboard'); return; }
       if (await appDialog.confirm('退出 GitVault？已保存的项目与任务恢复记录会保留。')) {
         try { await flushCredentials(); await NativeApp.exitApp(); } catch (error) { appDialog.notify((error as Error).message); }
@@ -3134,7 +3137,7 @@ Note: 此压缩包可直接解压至手机文件管理器或 APK 存储目录中
     };
     (window as any).__gitvaultPauseDaily=pause;return()=>{delete (window as any).__gitvaultPauseDaily;};
   },[]);
-  useEffect(()=>{const epoch=(window as any).__gitvaultDailyPauseEpoch;if(document.hidden&&epoch&&!isLoading&&!statusChecking.length)void (window as any).__gitvaultPauseDaily?.(epoch);},[isLoading,statusChecking.length]);
+  useEffect(()=>{const epoch=(window as any).__gitvaultDailyPauseEpoch;if(document.hidden&&epoch&&!isLoading&&!statusChecking.length)void (window as any).__gitvaultPauseDaily?.(epoch);},[isLoading,authorBusy,statusChecking.length]);
   useEffect(()=>{
     if(!hasDailyScheduler()||dailyWorker())return;let disposed=false,polling=false;
     const idle=()=>!disposed&&!document.hidden&&!dailyUiSuspended()&&!statusMutating.current&&!checkingRepos.current.size&&!appDialog.snapshot().active&&!document.querySelector('.fixed.inset-0')&&!/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName||'');
@@ -3275,6 +3278,7 @@ Note: 此压缩包可直接解压至手机文件管理器或 APK 存储目录中
 
       {/* MAIN CONTAINER */}
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 md:px-8 py-6">
+        {currentView === 'authors' && <AuthorRepositories projects={repos} token={globalToken} disabled={isLoading} onBusyChange={setAuthorBusy} onBack={()=>setCurrentView('projects')} onLog={(status,message)=>logOperation('作者仓库',status,undefined,message,'获取与保存公开仓库链接')} onImport={items=>{setBatchLinks(items.map(item=>item.url).join('\n'));setImportResults([]);setImportMode('batch');setTokenInput('');setErrorMsg('');setIsAddModalOpen(true);}} />}
         {/* SECTION 1: DASHBOARD VIEW */}
         {currentView === 'dashboard' && (
           <div className="flex flex-col gap-6">
@@ -3310,7 +3314,8 @@ Note: 此压缩包可直接解压至手机文件管理器或 APK 存储目录中
                 </p>
               </div>
 
-              <div className="flex flex-row md:flex-col gap-2 shrink-0 whitespace-nowrap">
+              <div className="flex flex-wrap md:flex-col gap-2 shrink-0">
+                <button type="button" onClick={()=>setCurrentView('authors')} className="px-4 py-2.5 bg-white border border-[#DFD8CE] rounded-xl text-xs text-[#5D6F5A]">作者仓库</button>
                 <button
                   onClick={() => setIsAddModalOpen(true)}
                   className="px-4 py-2.5 bg-gradient-to-r from-[#7E937F] to-[#8E9F8B] hover:brightness-105 text-white rounded-xl text-xs font-semibold shadow-xs transition flex flex-row items-center justify-center gap-2 whitespace-nowrap shrink-0"
@@ -3487,6 +3492,7 @@ Note: 此压缩包可直接解压至手机文件管理器或 APK 存储目录中
               </div>
 
               <div className="flex flex-row items-center gap-2 flex-wrap sm:flex-wrap whitespace-nowrap">
+                <button type="button" onClick={()=>setCurrentView('authors')} className="px-3 py-1.5 bg-white border border-[#DFD8CE] rounded-xl text-xs text-[#5D6F5A]">作者仓库</button>
                 <button
                   disabled={isLoading}
                   onClick={() => void checkAllUpdates()}
@@ -4493,6 +4499,7 @@ Note: 此压缩包可直接解压至手机文件管理器或 APK 存储目录中
               </button>
             </div>
 
+            <button type="button" onClick={()=>{setIsAddModalOpen(false);setCurrentView('authors');}} className="self-start text-xs text-[#5D6F5A] border border-[#DFD8CE] rounded-xl px-3 py-2">通过作者主页批量发现仓库</button>
             <div className="flex flex-row gap-4 border-b border-[#EDE7DF]">
               <button type="button" onClick={() => { setImportMode('single'); setErrorMsg(''); }} className={`pb-2 text-xs font-semibold border-b-2 ${importMode === 'single' ? 'border-[#8E9F8B] text-[#4D5E4A]' : 'border-transparent text-[#7A7367]'}`}>单个链接</button>
               <button type="button" onClick={() => { setImportMode('batch'); setErrorMsg(''); }} className={`pb-2 text-xs font-semibold border-b-2 ${importMode === 'batch' ? 'border-[#8E9F8B] text-[#4D5E4A]' : 'border-transparent text-[#7A7367]'}`}>批量导入链接</button>
