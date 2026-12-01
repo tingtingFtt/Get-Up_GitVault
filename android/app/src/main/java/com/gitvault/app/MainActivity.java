@@ -10,7 +10,26 @@ import androidx.core.view.WindowInsetsCompat;
 import androidx.core.graphics.Insets;
 
 public class MainActivity extends BridgeActivity {
+    private long dailyUiId,dailyGeneration;
+    private boolean dailyRendererFailed;
+    private android.widget.TextView dailyCover;
+    private final android.os.Handler dailyHandler=new android.os.Handler(android.os.Looper.getMainLooper());
+    @Override public void onStart(){super.onStart();if(dailyRendererFailed){DailySyncGate.foreground();return;}boolean reload=DailySyncGate.foreground()||dailyGeneration!=DailySyncGate.generation();if(reload){
+        android.view.ViewGroup content=findViewById(android.R.id.content);
+        if(dailyCover==null){dailyCover=new android.widget.TextView(this);dailyCover.setText("正在接续项目记录，请稍候…");dailyCover.setGravity(android.view.Gravity.CENTER);dailyCover.setBackgroundColor(Color.rgb(248,246,241));dailyCover.setClickable(true);content.addView(dailyCover,new android.view.ViewGroup.LayoutParams(-1,-1));}
+        dailyHandler.post(new Runnable(){@Override public void run(){if(isFinishing()||isDestroyed())return;if(DailySyncGate.active()){dailyHandler.postDelayed(this,200);return;}dailyGeneration=DailySyncGate.generation();getBridge().getWebView().reload();}});
+    }else{getBridge().getWebView().evaluateJavascript("window.__gitvaultDailyUiSuspended=false;delete window.__gitvaultDailyPauseEpoch",null);}}
+    @Override public void onStop(){long epoch=DailySyncGate.pause();try{getBridge().getWebView().evaluateJavascript("window.__gitvaultPauseDaily&&window.__gitvaultPauseDaily("+epoch+")",null);}catch(Exception ignored){}super.onStop();}
+    @Override public void onDestroy(){
+        dailyHandler.removeCallbacksAndMessages(null);GitVaultGitPlugin git=null;GitVaultNativePlugin files=null;
+        try{git=(GitVaultGitPlugin)getBridge().getPlugin("GitVaultGit").getInstance();files=(GitVaultNativePlugin)getBridge().getPlugin("GitVaultNative").getInstance();}catch(Exception ignored){}
+        final GitVaultGitPlugin stoppedGit=git;final GitVaultNativePlugin stoppedFiles=files;final long id=dailyUiId;super.onDestroy();
+        new Thread(()->{try{if(stoppedGit!=null)while(!stoppedGit.awaitBackgroundStop()){}if(stoppedFiles!=null)while(!stoppedFiles.awaitBackgroundStop()){}DailySyncGate.detached(id);}catch(InterruptedException error){Thread.currentThread().interrupt();}},"gitvault-ui-handoff").start();
+    }
+
     @Override public void onCreate(Bundle savedInstanceState) {
+        dailyUiId=DailySyncGate.attach();dailyGeneration=DailySyncGate.generation();
+        registerPlugin(GitVaultSchedulePlugin.class);
         registerPlugin(GitVaultDiagnosticsPlugin.class);
         registerPlugin(GitVaultNativePlugin.class);
         registerPlugin(GitVaultGitPlugin.class);
@@ -21,9 +40,10 @@ public class MainActivity extends BridgeActivity {
         content.setBackgroundColor(Color.rgb(248,246,241));
         getBridge().getWebView().setBackgroundColor(Color.rgb(248,246,241));
         getBridge().setWebViewClient(new com.getcapacitor.BridgeWebViewClient(getBridge()){
-            @Override public void onPageFinished(android.webkit.WebView view,String url){super.onPageFinished(view,url);CrashDiagnostics.event("native-startup",new org.json.JSONObject());}
+            @Override public void onPageFinished(android.webkit.WebView view,String url){super.onPageFinished(view,url);if(dailyCover!=null&&!DailySyncGate.active()){((android.view.ViewGroup)dailyCover.getParent()).removeView(dailyCover);dailyCover=null;}CrashDiagnostics.event("native-startup",new org.json.JSONObject());}
             @android.annotation.TargetApi(26)
             @Override public boolean onRenderProcessGone(android.webkit.WebView view,android.webkit.RenderProcessGoneDetail detail){
+                dailyRendererFailed=true;
                 org.json.JSONObject data=new org.json.JSONObject();try{data.put("didCrash",detail.didCrash()).put("rendererPriority",detail.rendererPriorityAtExit());}catch(Exception ignored){}CrashDiagnostics.event("webview-renderer-exit",data);
                 try{((GitVaultGitPlugin)getBridge().getPlugin("GitVaultGit").getInstance()).requestStopAll();}catch(Exception ignored){}
                 try{((GitVaultNativePlugin)getBridge().getPlugin("GitVaultNative").getInstance()).requestStopAll();}catch(Exception ignored){}

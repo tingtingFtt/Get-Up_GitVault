@@ -239,7 +239,7 @@ function inspect(doc, width, scenario) {
         await click(doc,'设置');
         if(scenario==='git-service'){const select=doc.querySelector('[aria-label="源码传输方式"]');Object.getOwnPropertyDescriptor(frame.contentWindow.HTMLSelectElement.prototype,'value').set.call(select,'git');select.dispatchEvent(new frame.contentWindow.Event('change',{bubbles:true}));await pause();}
         if(scenario==='backup') await click(doc,'数据备份与恢复');
-        if(scenario==='apk') await click(doc,'APK 下载存储目录');
+        if(scenario==='apk'){await click(doc,'APK 与后台任务');if(!doc.querySelector('[aria-label="每日后台同步"]')||!doc.querySelector('[aria-label="每日任务时间"]'))throw new Error('Missing daily scheduler settings');}
       }
       if (scenario === 'records-storage-error') {
         frame.contentWindow.dispatchEvent(new frame.contentWindow.CustomEvent('gitvault-secure-storage-error',{detail:'项目记录保存未完成；源码缓存已保留。'+'很长的存储失败原因'.repeat(40)}));

@@ -66,9 +66,12 @@ public class GitVaultNativePlugin extends Plugin {
             .setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build());
         return generator.generateKey();
     }
+    protected boolean backgroundHost(){return false;}
+    public boolean awaitBackgroundStop()throws InterruptedException{return io.awaitTermination(60,java.util.concurrent.TimeUnit.SECONDS)&&recordsIo.awaitTermination(60,java.util.concurrent.TimeUnit.SECONDS);}
     @PluginMethod public void readVault(PluginCall call) {
         io.execute(() -> {
             try {
+                if(!backgroundHost())DailySyncGate.awaitIdle();
                 SharedPreferences preferences = getContext().getSharedPreferences("gitvault_secure", 0);
                 String encrypted = preferences.getString("data", "");
                 String value = "";
@@ -97,11 +100,13 @@ public class GitVaultNativePlugin extends Plugin {
         });
     }
     @PluginMethod public void chooseDirectory(PluginCall call) {
+        DailySyncGate.holdInput();
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
         intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
-        startActivityForResult(call, intent, "directoryChosen");
+        try{startActivityForResult(call, intent, "directoryChosen");}catch(RuntimeException error){DailySyncGate.releaseInput();throw error;}
     }
     @ActivityCallback private void directoryChosen(PluginCall call, ActivityResult result) {
+        DailySyncGate.releaseInput();
         if (call == null) return;
         if (result.getResultCode() != Activity.RESULT_OK || result.getData() == null || result.getData().getData() == null) { call.reject("已取消选择目录", "CANCELLED"); return; }
         try {
@@ -224,6 +229,6 @@ public class GitVaultNativePlugin extends Plugin {
     }
     @PluginMethod public void abortDownload(PluginCall call) { discard(call.getString("id", "")); call.resolve(); }
     public void requestStopAll(){for(java.util.concurrent.atomic.AtomicBoolean stop:folderTasks.values())stop.set(true);}
-    @Override protected void handleOnDestroy() { requestStopAll();io.shutdown();recordsIo.execute(()->{if(records!=null)records.close();});recordsIo.shutdown(); }
+    @Override protected synchronized void handleOnDestroy() { if(io.isShutdown())return;requestStopAll();io.shutdown();recordsIo.execute(()->{if(records!=null)records.close();});recordsIo.shutdown(); }
     private void discard(String id) { File file = downloads.remove(id); if (file != null) file.delete(); names.remove(id); mimes.remove(id); }
 }

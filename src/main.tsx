@@ -17,6 +17,7 @@ async function start() {
     const {default:App}=await app;
     createRoot(document.getElementById('root')!).render(<AppErrorBoundary><App /></AppErrorBoundary>);
   } catch (error) {
+    if((window as any).__gitvaultDailyWorker){(window as any).GitVaultDaily?.finish(JSON.stringify({error:true,message:'后台启动失败，未继续写入；请查看诊断日志。'}));return;}
     diagnosticEvent('startup-error',{message:(error as Error).message,stack:(error as Error).stack});
     // A failed secure-store read must never be treated as an empty account.
     const root = document.getElementById('root')!;

@@ -1,3 +1,5 @@
+import DailySyncSettings from './components/DailySyncSettings';
+import {dailyWorker,dailyUiSuspended,hasDailyScheduler,dailyPlugin,runDailyProjects,type DailySettings} from './utils/dailySync';
 import {appReady,diagnosticReport} from './utils/diagnostics';
 import { readMetadataSource } from './utils/projectProvenance';
 import {folderBridge, folderTask, usesNativeFolder, hydrateFile, saveFolderArchive, withFolderConfirmation, type FolderFiles} from './utils/nativeFolder';
@@ -31,7 +33,7 @@ import { importCandidates, compareImportTrees, sameRepository, candidateExclusio
 import { projectSelections } from './utils/projectSelection';
 import { projectTargets, detachedTarget, sameTarget, targetHealthOf, targetKey, type TargetHealth, type TargetIdentity } from './utils/targetLifecycle';
 import { accountRegistry, AccountRecordPendingError, ExistingSourceError, REGISTRY_REPO, sameSource, type AccountProject, type TargetHistory } from './utils/accountRegistry';
-import { appendOperationLog, readOperationLogs, clearOperationLogs, type OperationLog } from './utils/operationLog';
+import { redactLog, appendOperationLog, readOperationLogs, clearOperationLogs, type OperationLog } from './utils/operationLog';
 import { bindingLabel, switchedHistory, isPrivateSynced, needsProjectUpdate } from './utils/projectBinding';
 import type { ProjectSource, UploadTarget, RemoteSnapshot, BackupVersion } from './utils/projectModel';
 import AppDialogs from './components/AppDialogs';
@@ -87,6 +89,7 @@ interface TrackedRepo {
   description?: string; // 用户项目详细描述
   tags: string[];
   checkInterval: number;
+  dailySync?: boolean;
   lastCheckedAt?: string;
   lastCheckAttemptAt?: string;
   checkError?: string;
@@ -295,6 +298,7 @@ export default function App() {
   const [projectTags, setProjectTags] = useState('');
   const [projectToken, setProjectToken] = useState('');
   const [projectCheckInterval, setProjectCheckInterval] = useState(0);
+  const [projectDailySync,setProjectDailySync]=useState(true);
   const [projectTokenTestStatus, setProjectTokenTestStatus] = useState<'idle' | 'testing' | 'success' | 'error'>('idle');
   const [projectTokenTestMsg, setProjectTokenTestMsg] = useState('');
 
@@ -443,6 +447,7 @@ export default function App() {
 
   const isApkEnvironment = useMemo(isNativeAndroid, []);
 
+  const dailyExecuting=useRef(false);
   const reposRef = useRef(repos);
   reposRef.current = repos;
   const checkingRepos = useRef(new Set<string>());
@@ -798,7 +803,7 @@ export default function App() {
     return () => { window.visualViewport?.removeEventListener('resize', resized); window.removeEventListener('gitvault-secure-storage-error', failure); window.removeEventListener('gitvault-storage-saved', saved); window.removeEventListener('beforeunload', leaving); };
   }, []);
   useEffect(() => {
-    if (!isApkEnvironment) return;
+    if (!isApkEnvironment||dailyWorker()) return;
     let disposed = false;
     const registration = NativeApp.addListener('backButton', async () => {
       if (appDialog.cancelActive()) return;
@@ -1183,6 +1188,7 @@ export default config;
     setProjectTags(repo.tags.join(', '));
     setProjectToken(repo.token || '');
     setProjectCheckInterval(repo.checkInterval || 0);
+    setProjectDailySync(repo.dailySync!==false);
     setApkTargetDirectory(`GitVault/${repo.repo}/`);
     setSelectedFolderToDownload('/');
     setProjectTokenTestStatus('idle');
@@ -1195,7 +1201,7 @@ export default config;
     event.preventDefault();if(!projectSettingsTarget)return;
     const repo=reposRef.current.find(item=>item.id===projectSettingsTarget.id);if(!repo)return;
     const tags=projectTags.split(',').map(tag=>tag.trim()).filter(Boolean);
-    const next={...repo,remark:projectRemark.trim(),description:projectDescription.trim(),tags:tags.length?tags:['默认'],token:projectToken.trim()||undefined,checkInterval:Number(projectCheckInterval)};
+    const next={...repo,remark:projectRemark.trim(),description:projectDescription.trim(),tags:tags.length?tags:['默认'],token:projectToken.trim()||undefined,checkInterval:Number(projectCheckInterval),dailySync:projectDailySync};
     let localSaved=false;
     try {
       patchRepo(repo.id,next);
@@ -1210,7 +1216,7 @@ export default config;
   useEffect(() => {
     const controller=new AbortController();statusBackground.current=controller;
     const interval=setInterval(()=>{
-      if(document.hidden||statusMutating.current||statusBackgroundActive.current||controller.signal.aborted)return;
+      if(dailyWorker()||dailyUiSuspended()||document.hidden||statusMutating.current||statusBackgroundActive.current||controller.signal.aborted)return;
       const now=Date.now();
       const due=reposRef.current.filter(repo=>!checkingRepos.current.has(repo.id)&&scheduledUpdateCheck(repo,now));
       statusBackgroundActive.current=true;
@@ -1344,6 +1350,7 @@ export default config;
   };
   // Import matching is read-only. A destination is bound only after an explicit choice.
   const chooseImportBase = async (data: { owner: string; repo: string; branch: string; repositoryId?: number; latestCommitSha: string; tree: RepoTreeItem[] }, token: string, extra: ImportCandidate[] = [], initial: Record<string,ImportComparison> = {},force=false): Promise<ImportChoice> => {
+    if(dailyExecuting.current)throw Object.assign(new Error('已有候选或目标关系需要确认，已跳过自动处理，请手动比较。'),{code:'NEEDS_CONFIRMATION'});
     const source = { owner: data.owner, repo: data.repo, branch: data.branch, repositoryId: data.repositoryId, url: `https://github.com/${data.owner}/${data.repo}` };
     const all = [...extra, ...importCandidates(reposRef.current, source)].sort((a,b)=>Number(a.confirmed===false)-Number(b.confirmed===false));
     const candidates = all.filter((candidate, i) => !all.slice(0, i).some(other => sameTarget(other.target, candidate.target)));
@@ -3083,6 +3090,58 @@ Note: 此压缩包可直接解压至手机文件管理器或 APK 存储目录中
       </g>
     );
   };
+
+  const dailyStarted=useRef(false);
+  const executeDaily=async(settings:DailySettings,background=false,scheduled=false)=>{
+    if(statusMutating.current)return;
+    startOperation();dailyExecuting.current=true;const signal=operationSignal();
+    const confirmations={confirm:appDialog.confirm,prompt:appDialog.prompt};
+    const needsConfirmation=async()=>{throw Object.assign(new Error('需要用户确认，已暂停自动处理；请在项目内手动操作。'),{code:'NEEDS_CONFIRMATION'});};
+    appDialog.confirm=needsConfirmation;appDialog.prompt=needsConfirmation;
+    const runtime=(window as any).GitVaultDaily;
+    const secrets=()=>[globalTokenRef.current,...reposRef.current.flatMap(p=>[p.token||'',p.uploadTarget?.token||'',p.forkTarget?.token||'',...Object.values(p.branchTargets||{}).map(t=>t.token||'')])];
+    const progress=(event:Event)=>{if(background)runtime?.progress(String((event as CustomEvent).detail).slice(0,500));};
+    window.addEventListener('gitvault-progress',progress);(window as any).__gitvaultCancelDaily=()=>cancelGithubOperation();
+    if((window as any).__gitvaultDailyCancelled)cancelGithubOperation();
+    const now=new Date(),day=dailyWorker()?.day||[now.getFullYear(),String(now.getMonth()+1).padStart(2,'0'),String(now.getDate()).padStart(2,'0')].join('-');
+    try{
+      const result=await runDailyProjects({projects:()=>reposRef.current,settings,day,signal,storage:localStorage,resume:background||scheduled,
+        run:async(project,write)=>{
+          let failure:unknown;
+          const queue=await runProjectBatch([{id:project.id,label:project.repo,name:project.repo,status:'pending'}],{signal,stallMs:120000,onChange:items=>{if(items[0].message)setLoadingText(items[0].message);},onResult:(_item,error)=>{failure=error;},run:async()=>{
+            if(write){const auth=project.uploadTarget?.token||globalTokenRef.current||project.token||'';if(!auth)throw new Error('自动上传需要可访问固定目标的 GitHub Token');return {message:await updateProject(project,auth)};}
+            const current=operationSignal(),status=await checkSingleRepoStatus(project.id,true,{signal:current,force:true});
+            if(status==='failed')throw new Error(reposRef.current.find(p=>p.id===project.id)?.checkError||'检测更新失败');
+            current.throwIfAborted();return {message:status==='updated'?'发现新版本，尚未自动上传':status==='skipped'?'已跳过':'当前已是最新版本'};
+          }});
+          if(queue[0].status!=='success')throw failure||new Error(queue[0].message||'项目处理未完成');return queue[0].message||'已完成';
+        },flush:flushCredentials,log:(project,status,message)=>logOperation('每日任务',status,project,message,'自动检查与同步'),
+        progress:message=>{setLoadingText(message);if(background)runtime?.progress(message);},secrets:secrets()});
+      await flushCredentials();
+      const message=`每日任务${result.cancelled?'已停止':'完成'}：成功 ${result.success} · 失败 ${result.failed} · 跳过 ${result.skipped} · 待处理 ${result.remaining}`;
+      if(background)runtime?.finish(JSON.stringify({...result,message}));else {if(hasDailyScheduler())await dailyPlugin.foregroundFinished({...result,message,scheduled});appDialog.notify(message);}
+    }catch(error){const message=redactLog((error as Error).message,secrets());logOperation('每日任务','error',undefined,message,'任务初始化或保存');if(background)runtime?.finish(JSON.stringify({error:true,message}));else appDialog.notify('每日任务未完成：'+message);}
+    finally{dailyExecuting.current=false;appDialog.confirm=confirmations.confirm;appDialog.prompt=confirmations.prompt;window.removeEventListener('gitvault-progress',progress);delete (window as any).__gitvaultCancelDaily;setIsLoading(false);}
+  };
+  useEffect(()=>{const worker=dailyWorker();if(worker&&!dailyStarted.current){dailyStarted.current=true;(window as any).GitVaultDaily?.started?.();void executeDaily(worker.settings,true);}},[]);
+  useEffect(()=>{
+    if(!hasDailyScheduler()||dailyWorker())return;
+    const pause=async(epoch:number)=>{
+      (window as any).__gitvaultDailyPauseEpoch=epoch;
+      let busy=statusMutating.current||checkingRepos.current.size>0||!!document.querySelector('.fixed.inset-0');
+      if(!busy)try{await flushCredentials();busy=statusMutating.current||checkingRepos.current.size>0;}catch{busy=true;}
+      const value=await dailyPlugin.uiPaused({epoch,busy});if(value.accepted&&(window as any).__gitvaultDailyPauseEpoch===epoch)(window as any).__gitvaultDailyUiSuspended=true;
+    };
+    (window as any).__gitvaultPauseDaily=pause;return()=>{delete (window as any).__gitvaultPauseDaily;};
+  },[]);
+  useEffect(()=>{const epoch=(window as any).__gitvaultDailyPauseEpoch;if(document.hidden&&epoch&&!isLoading&&!statusChecking.length)void (window as any).__gitvaultPauseDaily?.(epoch);},[isLoading,statusChecking.length]);
+  useEffect(()=>{
+    if(!hasDailyScheduler()||dailyWorker())return;let disposed=false,polling=false;
+    const idle=()=>!disposed&&!document.hidden&&!dailyUiSuspended()&&!statusMutating.current&&!checkingRepos.current.size&&!appDialog.snapshot().active&&!document.querySelector('.fixed.inset-0')&&!/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName||'');
+    const check=async()=>{if(polling||!idle())return;polling=true;try{const state=await dailyPlugin.state();if(idle()&&state.due&&!state.running)await executeDaily(state.settings,false,true);}catch{/* The native job retains its own diagnostic and retry state. */}finally{polling=false;}};
+    const timer=setInterval(()=>void check(),60000);void check();return()=>{disposed=true;clearInterval(timer);};
+  },[]);
+  if(dailyWorker())return null;
 
   return (
     <div className="app-shell min-h-screen bg-[#F8F6F1] text-[#2E2B27] flex flex-col font-sans selection:bg-[#9CB09D] selection:text-white pb-24 md:pb-20">
@@ -5036,7 +5095,7 @@ Note: 此压缩包可直接解压至手机文件管理器或 APK 存储目录中
                 }`}
               >
                 <Smartphone className="w-4 h-4 shrink-0" />
-                <span>APK 下载存储目录</span>
+                <span>APK 与后台任务</span>
               </button>
             </div>
 
@@ -5158,6 +5217,7 @@ Note: 此压缩包可直接解压至手机文件管理器或 APK 存储目录中
             {/* TAB 3: APK DOWNLOAD DIRECTORY */}
             {settingsTab === 'apk' && (
               <div className="flex-1 overflow-y-auto flex flex-col gap-4 text-xs pr-1">
+                <DailySyncSettings busy={isLoading} onRun={settings=>executeDaily(settings)} />
                 {isApkEnvironment&&<button type="button" onClick={openAppUpdater} className="px-3 py-2 border border-[#DFD8CE] rounded-xl bg-[#FAF8F5] text-[#4D5E4A]">应用更新 · 检查、下载与覆盖安装</button>}
                 {/* APK Environment Status Alert */}
                 {isApkEnvironment ? (
@@ -5528,7 +5588,8 @@ Note: 此压缩包可直接解压至手机文件管理器或 APK 存储目录中
                 </div>
 
                 <div className="flex flex-col gap-1.5">
-                  <label className="text-xs font-semibold text-[#474239]">定时自动检测远程状态频率</label>
+                  <label className="text-xs flex items-start gap-2"><input aria-label="此项目参与每日任务" type="checkbox" checked={projectDailySync} onChange={e=>setProjectDailySync(e.target.checked)} className="mt-0.5"/><span>此项目参与每日任务（需在 APK 设置开启全局任务；未固定仓库的项目只检测）</span></label>
+                  <label className="text-xs font-semibold text-[#474239]">应用运行期间自动检测频率</label>
                   <select
                     value={projectCheckInterval}
                     onChange={e => setProjectCheckInterval(Number(e.target.value))}

@@ -52,8 +52,9 @@ public class GitVaultGitPlugin extends Plugin {
     private void recordFailure(String id,String stage,PluginCall call,Throwable error){Staged staged=sessions.get(id);CrashDiagnostics.gitFailure(id,stage,staged==null?call.getString("owner","")+"/"+call.getString("repo",""):staged.project,staged==null?call.getString("branch",call.getString("ref","")):staged.branch,error,call.getString("token",""));}
     private static final long PROCESS_START=System.currentTimeMillis();
     @Override public void load(){java.util.concurrent.ExecutorService cleanup=Executors.newSingleThreadExecutor();cleanup.execute(()->{try{File[] leftovers=getContext().getCacheDir().listFiles((dir,name)->name.startsWith("gitvault-session-")&&new File(dir,name).lastModified()<PROCESS_START);if(leftovers!=null)for(File file:leftovers)remove(file);CrashDiagnostics.event("startup-cleanup",new org.json.JSONObject());}finally{cleanup.shutdown();}});}
-    public void requestStopAll(){for(AtomicBoolean stop:cancelled.values())stop.set(true);for(GitNetwork network:networkTasks.values())cancelIo.execute(network::disconnect);}
-    @Override protected void handleOnDestroy(){requestStopAll();io.execute(()->{for(String id:new ArrayList<>(sessions.keySet()))releaseSession(id);});for(GitNetwork network:networkTasks.values())cancelIo.execute(network::disconnect);io.shutdown();cancelIo.shutdown();}
+    public void requestStopAll(){for(AtomicBoolean stop:cancelled.values())stop.set(true);for(GitNetwork network:networkTasks.values())if(!cancelIo.isShutdown())try{cancelIo.execute(network::disconnect);}catch(RejectedExecutionException ignored){} }
+    public boolean awaitBackgroundStop()throws InterruptedException{return io.awaitTermination(60,TimeUnit.SECONDS)&&cancelIo.awaitTermination(60,TimeUnit.SECONDS);}
+    @Override protected synchronized void handleOnDestroy(){if(io.isShutdown())return;requestStopAll();io.execute(()->{for(String id:new ArrayList<>(sessions.keySet()))releaseSession(id);});for(GitNetwork network:networkTasks.values())cancelIo.execute(network::disconnect);io.shutdown();cancelIo.shutdown();}
     @PluginMethod public void prepareUpload(PluginCall call){
         String id=call.getString("id","");if(id.isEmpty()||cancelled.putIfAbsent(id,new AtomicBoolean())!=null){call.reject("Git 任务 ID 无效");return;}
         io.execute(()->{try{

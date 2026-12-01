@@ -1891,3 +1891,21 @@ test('checking the original upstream cannot clear an unavailable explicitly foll
  await click('仓库已有项目 (1)');await click('查看来源异常');await click('检测原始上游');await waitFor(()=>!!storedProjects()[0].upstreamStatus?.checkedAt);
  assert.deepEqual(storedProjects()[0].updateCheckIssue,issue);assert.deepEqual(storedProjects()[0].primarySource,primarySource);assert.equal(document.querySelectorAll('button[title="删除项目"]').length,1);assert.equal(requests.length,1);
 });
+
+
+test('headless daily sync reuses binding and history, writes only the fixed branch and checkpoints a restart',async()=>{
+ const server=accountHttpFixture();await enterWorkbench();await click('分叉与私有仓');await click('立即新建私人仓库并上传');await waitFor(()=>storedProjects()[0].remoteSnapshot?.commitSha);await waitFor(()=>server.document()?.projects[0]?.target.id===storedProjects()[0].uploadTarget?.id);
+ await waitFor(()=>alerts.some(message=>message.includes('已验证完整上传')));
+ const saved=storedProjects()[0],oldHead=server.repositories.get('project')!.refs.get('develop');server.setSource('v3');let finished:any;
+ (window as any).__gitvaultDailyWorker={id:'daily-test',day:'2026-12-01',settings:{enabled:true,time:'03:00',wifiOnly:true,chargingOnly:false,mode:'sync',scope:'bound'}};(window as any).GitVaultDaily={progress:()=>{},finish:(value:string)=>{finished=JSON.parse(value);}};
+ try{await reloadProject(saved);await waitFor(()=>!!finished);assert.equal(finished.failed,0,JSON.stringify({finished,logs:localStorage.getItem('gitvault_operation_logs_v1')}));assert.equal(finished.success,1,JSON.stringify({finished,logs:localStorage.getItem('gitvault_operation_logs_v1')}));
+  const updated=storedProjects()[0];assert.equal(updated.latestCommitSha,'v3');assert.equal(updated.uploadTarget.id,saved.uploadTarget.id);assert.equal(updated.uploadTarget.branch,'develop');assert.equal(updated.backups[0].commitSha,'v2');assert.equal(updated.remoteSnapshot.sourceSha,'v3');assert.notEqual(server.repositories.get('project')!.refs.get('develop'),oldHead);assert.equal(server.repositories.get('project')!.refs.get('main'),'init');assert.ok(!document.querySelector('.app-header'));
+  const writes=server.sent.filter(r=>r.method!=='GET').length;finished=undefined;await reloadProject(updated);await waitFor(()=>!!finished);assert.equal(server.sent.filter(r=>r.method!=='GET').length,writes);assert.equal(finished.skipped,1);
+ }finally{delete (window as any).__gitvaultDailyWorker;delete (window as any).GitVaultDaily;delete (window as any).__gitvaultDailyCancelled;}
+});
+
+
+test('project daily participation survives settings save and reload without changing its branch or history',async()=>{
+ await enterWorkbench();await click('编辑备注与描述');const field=document.querySelector<HTMLInputElement>('[aria-label="此项目参与每日任务"]')!;assert.ok(field.checked);await act(async()=>field.click());await click('保存修改');await waitFor(()=>storedProjects()[0].dailySync===false);
+ const saved=storedProjects()[0];assert.equal(saved.branch,'develop');assert.equal(saved.backups[0].commitSha,'v1');await reloadProject(saved);await enterWorkbench();await click('编辑备注与描述');assert.equal(document.querySelector<HTMLInputElement>('[aria-label="此项目参与每日任务"]')!.checked,false);
+});
