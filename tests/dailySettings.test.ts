@@ -1,0 +1,17 @@
+import {dom} from './dom';
+import {beforeEach,afterEach,test} from 'node:test';
+import assert from 'node:assert/strict';
+import React,{act} from 'react';
+import {createRoot,type Root} from 'react-dom/client';
+import {Capacitor} from '@capacitor/core';
+import DailySyncSettings from '../src/components/DailySyncSettings';
+import {dailyPlugin,defaultDailySettings} from '../src/utils/dailySync';
+import {appDialog} from '../src/utils/appDialog';
+const bridge={...dailyPlugin},platform={isNativePlatform:Capacitor.isNativePlatform,getPlatform:Capacitor.getPlatform,isPluginAvailable:Capacitor.isPluginAvailable},notify=appDialog.notify;
+let root:Root,configured:any[],events:string[],saved:number,allow:boolean;
+beforeEach(async()=>{document.body.innerHTML='<div id="root"></div>';configured=[];events=[];saved=0;allow=true;Object.assign(Capacitor,{isNativePlatform:()=>true,getPlatform:()=> 'android',isPluginAvailable:()=>true});dailyPlugin.state=async()=>({settings:{...defaultDailySettings},running:false});dailyPlugin.requestNotifications=async()=>{events.push('permission');return {granted:allow};};dailyPlugin.configure=async v=>{events.push('configure');configured.push(v);return {settings:v,running:false};};appDialog.notify=()=>{};root=createRoot(document.getElementById('root')!);await act(async()=>root.render(React.createElement(DailySyncSettings,{busy:false,onRun:async()=>{},onSaved:()=>saved++})));});
+afterEach(async()=>{await act(async()=>root.unmount());Object.assign(dailyPlugin,bridge);Object.assign(Capacitor,platform);appDialog.notify=notify;});
+const save=()=>[...document.querySelectorAll('button')].find(b=>b.textContent==='保存每日任务设置')!;
+test('enabling daily work obtains notification permission before saving and closes only after a successful save',async()=>{await act(async()=>document.querySelector<HTMLInputElement>('[aria-label="开启每日后台同步"]')!.click());const field=document.querySelector<HTMLInputElement>('[aria-label="每日任务时间"]')!;await act(async()=>{Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype,'value')!.set!.call(field,'04:30');field.dispatchEvent(new Event('input',{bubbles:true}));});await act(async()=>save().click());assert.deepEqual(events,['permission','configure']);assert.equal(configured[0].time,'04:30');assert.equal(configured[0].enabled,true);assert.equal(saved,1);});
+test('denied notifications leave the persisted task disabled and the settings open',async()=>{allow=false;await act(async()=>document.querySelector<HTMLInputElement>('[aria-label="开启每日后台同步"]')!.click());await act(async()=>save().click());assert.equal(configured.length,0);assert.equal(saved,0);assert.ok(document.querySelector('[role="alert"]')?.textContent?.includes('允许任务通知'));});
+test('web browsers show the native scheduler requirement and disable scheduling controls',async()=>{await act(async()=>root.unmount());Object.assign(Capacitor,{isNativePlatform:()=>false,isPluginAvailable:()=>false});root=createRoot(document.getElementById('root')!);await act(async()=>root.render(React.createElement(DailySyncSettings,{busy:false,onRun:async()=>assert.fail('Unsupported browsers must not schedule work')})));assert.equal(document.querySelector('fieldset')?.disabled,true);assert.ok(document.body.textContent?.includes('不支持原生后台任务'));assert.equal(configured.length,0);});

@@ -1,10 +1,10 @@
 import {useEffect,useState} from 'react';
 import {dailyPlugin,defaultDailySettings,hasDailyScheduler,type DailySettings,type DailyState} from '../utils/dailySync';
 import {appDialog} from '../utils/appDialog';
-export default function DailySyncSettings({busy,onRun}:{busy:boolean;onRun:(settings:DailySettings)=>Promise<void>}){
+export default function DailySyncSettings({busy,onRun,onSaved}:{busy:boolean;onRun:(settings:DailySettings)=>Promise<void>;onSaved?:()=>void}){
  const [state,setState]=useState<DailyState>({settings:defaultDailySettings,running:false}),[settings,setSettings]=useState(defaultDailySettings),[saving,setSaving]=useState(false),[error,setError]=useState('');const available=hasDailyScheduler();
  useEffect(()=>{if(!available)return;let disposed=false;void dailyPlugin.state().then(v=>{if(!disposed){setState(v);setSettings(v.settings);}}).catch(e=>{if(!disposed)setError(e.message);});return()=>{disposed=true;};},[available]);
- const save=async()=>{setSaving(true);setError('');try{if(settings.enabled&&!((await dailyPlugin.requestNotifications()).granted))throw new Error('请允许任务通知，以便查看进度和取消后台同步。');const value=await dailyPlugin.configure(settings);setState(value);setSettings(value.settings);appDialog.notify(settings.enabled?'每日后台任务已开启，项目单独开关仍生效。':'每日后台任务已关闭。');}catch(e){setError((e as Error).message);}finally{setSaving(false);}};
+ const save=async()=>{setSaving(true);setError('');try{if(settings.enabled&&!((await dailyPlugin.requestNotifications()).granted))throw new Error('请允许任务通知，以便查看进度和取消后台同步。');const value=await dailyPlugin.configure(settings);setState(value);setSettings(value.settings);appDialog.notify(settings.enabled?'每日后台任务已开启，项目单独开关仍生效。':'每日后台任务已关闭。');onSaved?.();}catch(e){setError((e as Error).message);}finally{setSaving(false);}};
  const input='w-full min-w-0 bg-[#FAF8F5] border border-[#DFD8CE] rounded-xl px-3 py-2 text-xs';
  return <section aria-label="每日后台同步" className="bg-white border border-[#E5DFD7] rounded-2xl p-4 flex flex-col gap-3 min-w-0">
  <h3 className="font-semibold text-[#474239] text-sm">每日后台检查与自动同步</h3>

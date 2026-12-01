@@ -26,7 +26,8 @@ public class DailySyncWorker extends Worker {
   PendingIntent stop=PendingIntent.getBroadcast(c,0,new Intent(c,DailySyncReceiver.class).setAction(DailySyncSchedule.CANCEL),PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_IMMUTABLE);
   return new NotificationCompat.Builder(c,DailySyncSchedule.CHANNEL).setSmallIcon(android.R.drawable.stat_notify_sync).setContentTitle("GitVault 每日任务").setContentText(message).setContentIntent(open).setOngoing(true).addAction(android.R.drawable.ic_menu_close_clear_cancel,"取消本次任务",stop).build();
  }
- private void progress(String message){long now=android.os.SystemClock.elapsedRealtime();if(now-notified<1000)return;notified=now;String safe=CrashDiagnostics.safe(message,300);DailySyncSchedule.update(getApplicationContext(),safe,"运行中",false);((NotificationManager)getApplicationContext().getSystemService(Context.NOTIFICATION_SERVICE)).notify(NOTIFICATION,notification(safe));}
+ private ForegroundInfo foregroundInfo(String message){return Build.VERSION.SDK_INT>=29?new ForegroundInfo(NOTIFICATION,notification(message),ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC):new ForegroundInfo(NOTIFICATION,notification(message));}
+ private void progress(String message){long now=android.os.SystemClock.elapsedRealtime();if(now-notified<1000)return;notified=now;String safe=CrashDiagnostics.safe(message,300);DailySyncSchedule.update(getApplicationContext(),safe,"运行中",false);setForegroundAsync(foregroundInfo(safe));}
  public final class Runtime {
   @JavascriptInterface public void call(String payload){DailySyncPorts current=ports;if(current!=null)current.call(payload);}
   @JavascriptInterface public void progress(String message){DailySyncWorker.this.progress(message);}
@@ -63,11 +64,12 @@ public class DailySyncWorker extends Worker {
   try{
    JSONObject settings=DailySyncSchedule.settings(c);if(!DailySyncSchedule.due(c))return Result.success();
    if(!DailySyncSchedule.notificationsAllowed(c)){DailySyncSchedule.update(c,"任务通知权限已关闭，请在设置中重新允许","等待权限",true);return Result.success();}
+   if(!DailySyncSchedule.notificationsAllowed(c)){DailySyncSchedule.update(c,"通知权限已关闭，请重新允许后恢复每日任务","待处理",true);return Result.success();}
    lease=DailySyncGate.begin(this::cancel);if(!lease)return Result.retry();
    SharedPreferences budget=DailySyncSchedule.preferences(c);String today=DailySyncSchedule.day();int runs=today.equals(budget.getString("runsDay",""))?budget.getInt("runs",0):0;
    if(runs>=6){DailySyncSchedule.completed(c,new JSONObject().put("error",true).put("message","今日后台任务多次中断，进度已保留；可手动执行或等待明天"),true);return Result.success();}
    budget.edit().putString("runsDay",today).putInt("runs",runs+1).commit();
-   ForegroundInfo info=Build.VERSION.SDK_INT>=29?new ForegroundInfo(NOTIFICATION,notification("准备检查项目更新，可取消"),ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC):new ForegroundInfo(NOTIFICATION,notification("准备检查项目更新，可取消"));setForegroundAsync(info).get(20,TimeUnit.SECONDS);
+   setForegroundAsync(foregroundInfo("准备检查项目更新，可取消")).get(20,TimeUnit.SECONDS);
    DailySyncSchedule.update(c,"正在启动每日后台任务","运行中",false);start(settings);long start=android.os.SystemClock.elapsedRealtime(),deadline=start+25*60*1000,stopAt=0;
    while(!complete.await(1,TimeUnit.SECONDS)){
     long now=android.os.SystemClock.elapsedRealtime();if(!ready&&now-start>60000){failure("后台资源未能及时启动，请查看日志后重试");cancel();break;}

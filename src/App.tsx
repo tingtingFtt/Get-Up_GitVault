@@ -5217,7 +5217,7 @@ Note: 此压缩包可直接解压至手机文件管理器或 APK 存储目录中
             {/* TAB 3: APK DOWNLOAD DIRECTORY */}
             {settingsTab === 'apk' && (
               <div className="flex-1 overflow-y-auto flex flex-col gap-4 text-xs pr-1">
-                <DailySyncSettings busy={isLoading} onRun={settings=>executeDaily(settings)} />
+                <DailySyncSettings busy={isLoading} onRun={settings=>executeDaily(settings)} onSaved={()=>setIsSettingsModalOpen(false)} />
                 {isApkEnvironment&&<button type="button" onClick={openAppUpdater} className="px-3 py-2 border border-[#DFD8CE] rounded-xl bg-[#FAF8F5] text-[#4D5E4A]">应用更新 · 检查、下载与覆盖安装</button>}
                 {/* APK Environment Status Alert */}
                 {isApkEnvironment ? (
