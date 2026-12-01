@@ -28,7 +28,7 @@ final class DailySyncSchedule {
   long now=System.currentTimeMillis(),wait=delay(v.getString("time"),now);
   PeriodicWorkRequest request=request(v).setNextScheduleTimeOverride(now+wait).build();
   if(replace||!preferences(c).contains("nextDue"))if(!preferences(c).edit().putLong("nextDue",now+wait).commit())throw new java.io.IOException("每日任务时间未保存");
-  manager.enqueueUniquePeriodicWork(NAME,replace?ExistingPeriodicWorkPolicy.CANCEL_AND_REENQUEUE:ExistingPeriodicWorkPolicy.KEEP,request).getResult().get(8,TimeUnit.SECONDS);
+  manager.enqueueUniquePeriodicWork(NAME,replace?ExistingPeriodicWorkPolicy.UPDATE:ExistingPeriodicWorkPolicy.KEEP,request).getResult().get(8,TimeUnit.SECONDS);
  }
  static PeriodicWorkRequest.Builder request(JSONObject v){Constraints constraints=new Constraints.Builder().setRequiredNetworkType(v.optBoolean("wifiOnly",true)?NetworkType.UNMETERED:NetworkType.CONNECTED).setRequiresCharging(v.optBoolean("chargingOnly")).setRequiresBatteryNotLow(true).setRequiresStorageNotLow(true).build();return new PeriodicWorkRequest.Builder(DailySyncWorker.class,24,TimeUnit.HOURS).setConstraints(constraints).setBackoffCriteria(BackoffPolicy.EXPONENTIAL,30,TimeUnit.SECONDS).addTag(NAME);}
  static void realign(Context c)throws Exception{JSONObject v=settings(c);if(!v.optBoolean("enabled"))return;WorkManager manager=WorkManager.getInstance(c);for(WorkInfo info:manager.getWorkInfosForUniqueWork(NAME).get(8,TimeUnit.SECONDS))if(!info.getState().isFinished())manager.updateWork(request(v).setId(info.getId()).setNextScheduleTimeOverride(preferences(c).getLong("nextDue",System.currentTimeMillis()+delay(v.getString("time"),System.currentTimeMillis()))).build()).get(8,TimeUnit.SECONDS);}
