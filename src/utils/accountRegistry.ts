@@ -243,7 +243,7 @@ export function createAccountRegistry(api = githubApi, wait = retryDelay) {
         reservation = old.switchReservation; return document;
       }
       if (document.projects.some(item => !sameSource(item.source,source) && (equalTarget(item.target,target) || equalTarget(item.switchReservation?.target,target)))) throw new Error('新目标已绑定其他来源，不能覆盖');
-      reservation = {phase:'reserved',createdEntry:!old,id:crypto.randomUUID(),from:old?.state==='active'?old.target:undefined,target:cleanTarget(target),branch,sourceSha,sourceBranch:source.branch,createdAt:new Date().toISOString()};
+      reservation = {phase:'reserved',createdEntry:!old&&!expected,id:crypto.randomUUID(),from:old?.state==='active'?old.target:expected,target:cleanTarget(target),branch,sourceSha,sourceBranch:source.branch,createdAt:new Date().toISOString()};
       const entry: AccountProject = old || {source,target:expected||target,kind:'upload',state:expected?.id?'active':'reserved',createdByApp:true,bindings:expected?{[source.branch]:{branch:(expected as TargetIdentity & {branch?:string}).branch || source.branch,updatedAt:reservation.createdAt}}:{},updatedAt:reservation.createdAt};
       return {...document,projects:[...document.projects.filter(item=>!sameSource(item.source,source)),{...entry,switchReservation:reservation}]};
     },signal);
@@ -261,7 +261,7 @@ export function createAccountRegistry(api = githubApi, wait = retryDelay) {
     if(!lease)return document;
     if(lease.id!==id)throw new Error('另存任务已被其他设备更换，未撤销新任务');
     if(lease.phase==='writing'||!lease.phase&&!allowLegacy)throw new Error('另存已进入写入阶段或阶段无法确认，请比较目标后继续；未删除任何仓库');
-    const createdEntry=lease.createdEntry===true||!lease.phase&&old!.state==='reserved'&&!old!.reservationId&&!Object.keys(old!.bindings).length;
+    const createdEntry=old!.state==='reserved'&&!old!.reservationId&&!Object.keys(old!.bindings).length&&(lease.createdEntry===true||!lease.phase);
     return {...document,projects:createdEntry?document.projects.filter(item=>item!==old):document.projects.map(item=>item===old?{...item,switchReservation:undefined}:item)};
   },signal);
   const completeSwitch = async (project: AccountProject, reservationId: string, token: string, signal = operationSignal()) => change(token,document => {

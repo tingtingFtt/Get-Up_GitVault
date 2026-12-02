@@ -389,3 +389,11 @@ test('a legacy failed switch requires explicit abandonment and keeps its old tar
  await f.registry.cancelSwitch(source,'legacy','token',undefined,true);
  assert.deepEqual(f.document().projects[0].profile,legacy.profile);assert.equal(f.document().projects[0].target.id,77);assert.equal(f.document().projects[0].switchReservation,undefined);
 });
+
+test('cancelling a switch preserves a local fixed target that was not yet in the account registry',async()=>{
+ const f=fixture();const target={...project().target,branch:'release'};
+ const lease=await f.registry.reserveSwitch(source,{owner:'me',repo:'new-copy'},'main',target,'token');
+ assert.equal(lease.from?.id,77);assert.equal(lease.createdEntry,false);
+ await f.registry.cancelSwitch(source,lease.id,'token');
+ const saved=f.document().projects[0];assert.equal(saved.target.id,77);assert.equal(saved.state,'active');assert.equal(saved.bindings.main.branch,'release');assert.equal(saved.switchReservation,undefined);
+});
