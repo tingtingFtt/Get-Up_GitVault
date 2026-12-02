@@ -367,3 +367,25 @@ test('refresh clears completed discovery evidence and retrieves changed metadata
   assert.equal((await registry.discover(source,'token',undefined,true)).legacy.length,0);
   assert.equal(f.requests.filter(request=>request.path.startsWith('/user/repos?')).length,2);
 });
+
+test('abandoning an unwritten switch removes only its lease and fences off competing and writing tasks',async()=>{
+ const f=fixture();await f.registry.save(project(),'token');const lease=await f.registry.reserveSwitch(source,{owner:'me',repo:'copy'},'main',project().target,'token');
+ await assert.rejects(f.registry.cancelSwitch(source,'stale','token'),/其他设备/);
+ await f.registry.cancelSwitch(source,lease.id,'token');assert.equal(f.document().projects[0].target.id,77);assert.equal(f.document().projects[0].bindings.main.branch,'release');assert.equal(f.document().projects[0].switchReservation,undefined);
+ await f.registry.cancelSwitch(source,lease.id,'token');
+ const next=await f.registry.reserveSwitch(source,{owner:'me',repo:'copy'},'main',project().target,'token');
+ await f.registry.markSwitchWriting(source,next.id,{id:99,owner:'me',repo:'copy'},'token');
+ await assert.rejects(f.registry.cancelSwitch(source,next.id,'token',undefined,true),/写入阶段/);assert.equal(f.document().projects[0].switchReservation.phase,'writing');assert.equal(f.document().projects[0].target.id,77);
+});
+test('cancelling a switch-only reservation releases an unbound source without losing another source',async()=>{
+ const f=fixture();await f.registry.save(project(),'token');const other={...source,repo:'other',repositoryId:100};
+ const lease=await f.registry.reserveSwitch(other,{owner:'me',repo:'other-copy'},'main',undefined,'token');
+ await f.registry.cancelSwitch(other,lease.id,'token');assert.equal(f.document().projects.length,1);assert.equal(f.document().projects[0].source.repositoryId,42);
+});
+test('a legacy failed switch requires explicit abandonment and keeps its old target and profile',async()=>{
+ const legacy=project({profile:{tags:['saved'],remark:'note',description:'description',updatedAt:'now'},switchReservation:{id:'legacy',target:{owner:'me',repo:'copy'},branch:'main',createdAt:'old'}});
+ const f=fixture({document:{app:'Get-Up_GitVault',version:1,account:'me',projects:[legacy]}});
+ await assert.rejects(f.registry.cancelSwitch(source,'legacy','token'),/阶段无法确认/);
+ await f.registry.cancelSwitch(source,'legacy','token',undefined,true);
+ assert.deepEqual(f.document().projects[0].profile,legacy.profile);assert.equal(f.document().projects[0].target.id,77);assert.equal(f.document().projects[0].switchReservation,undefined);
+});

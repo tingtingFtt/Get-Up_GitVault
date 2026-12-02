@@ -1,3 +1,4 @@
+import {switchTarget,sameSwitchTarget} from './utils/switchTarget';
 import AuthorRepositories from './components/AuthorRepositories';
 import DailySyncSettings from './components/DailySyncSettings';
 import {dailyWorker,dailyUiSuspended,hasDailyScheduler,dailyPlugin,runDailyProjects,type DailySettings} from './utils/dailySync';
@@ -22,7 +23,7 @@ import {
 } from 'lucide-react';
 const RepoHeatmap = React.lazy(() => import('./components/RepoHeatmap'));
 import { localCache, transferCache, CachedFile } from './utils/localCache';
-import { githubApi, githubClient, beginGithubOperation, cancelGithubOperation, isOperationCancelled, operationSignal, parseRepository, gitBlobSha, GitHubError, TargetRepositoryError } from './utils/githubClient';
+import { githubApi, githubClient, beginGithubOperation, cancelGithubOperation, isOperationCancelled, operationSignal, parseRepository, gitBlobSha, GitHubError, TargetRepositoryError, RepositoryAlreadyExistsError } from './utils/githubClient';
 import { safeFetchJson } from './utils/api';
 import { sourceOf, pullSourceOf, savedSnapshot, archiveVersion, renamedProject, targetForBranch, assertBranchTarget, followsSavedTarget, restoreImplicitSource } from './utils/projectModel';
 import { parseImportLinks, type ImportLink } from './utils/importLinks';
@@ -54,7 +55,7 @@ interface RepoTreeItem {
 }
 
 interface SwitchRequest { mode: 'create'|'existing'; name: string; branch: string; token: string; purge: boolean; expectedId?: number }
-interface PendingSwitch { manifest?: Pick<TrackedRepo,'tree'|'commitMessage'|'commitAuthor'|'commitDate'>; request: Omit<SwitchRequest,'token'>; reservationId: string; sourceSha: string; sourceBranch: string; oldTarget?: TargetIdentity; result?: {verified:boolean;repoId?:number;owner:string;repo:string;branch:string;commitSha:string;htmlUrl:string;repoPrivate?:boolean} }
+interface PendingSwitch { writeStarted?:boolean; manifest?: Pick<TrackedRepo,'tree'|'commitMessage'|'commitAuthor'|'commitDate'>; request: Omit<SwitchRequest,'token'>; reservationId: string; sourceSha: string; sourceBranch: string; oldTarget?: TargetIdentity; result?: {verified:boolean;repoId?:number;owner:string;repo:string;branch:string;commitSha:string;htmlUrl:string;repoPrivate?:boolean} }
 interface TrackedRepo {
   excludedCandidates?: CandidateExclusion[];
   primarySource?: ProjectSource;
@@ -1741,7 +1742,7 @@ export default config;
     const unfinished=found.recorded.find(item=>item.switchReservation);
     if(unfinished?.switchReservation) {
       const reservation=unfinished.switchReservation;
-      patchRepo(repo.id,{pendingSwitch:{reservationId:reservation.id,sourceSha:reservation.sourceSha || repo.latestCommitSha,sourceBranch:reservation.sourceBranch || source.branch,oldTarget:reservation.from,request:{mode:'existing',name:`${reservation.target.owner}/${reservation.target.repo}`,branch:reservation.branch,expectedId:reservation.target.id,purge:false}}});
+      patchRepo(repo.id,{pendingSwitch:{writeStarted:reservation.phase==='writing',reservationId:reservation.id,sourceSha:reservation.sourceSha || repo.latestCommitSha,sourceBranch:reservation.sourceBranch || source.branch,oldTarget:reservation.from,request:{mode:'existing',name:`${reservation.target.owner}/${reservation.target.repo}`,branch:reservation.branch,expectedId:reservation.target.id,purge:false}}});
       throw new Error('账号有尚未完成的另存任务，已恢复任务，请在“另存并切换固定仓库”中比较后继续');
     }
     if (entry) {
@@ -1936,27 +1937,45 @@ export default config;
     const signal=operationSignal(),token=request.token; operationTokens.current.add(token);
     if(!token) throw new Error('请填写当前账号的 GitHub Token');
     const user=await githubApi('/user',token);
-    const parsed=request.mode==='existing'?parseRepository(request.name):{owner:user.login,repo:request.name.trim()};
+    const parsed=switchTarget(request.name,user.login,request.mode);
     if(!/^[a-zA-Z0-9._-]{1,100}$/.test(parsed.repo)||/^\.+$/.test(parsed.repo)||parsed.repo.toLowerCase()===REGISTRY_REPO)throw new Error('新仓库名称无效');
     if(!request.branch.trim())throw new Error('请填写目标分支');
     let pending=repo.pendingSwitch;
-    if(pending && ((pending.request.name!==request.name && pending.request.name!==`${parsed.owner}/${parsed.repo}`) || pending.request.branch!==request.branch))throw new Error('已有另存任务未完成，请继续原任务，不能重复创建新仓库');
+    if(pending && (!sameSwitchTarget(pending.request,{...parsed,id:request.expectedId},user.login) || pending.request.branch!==request.branch))throw new Error('已有另存任务未完成；可继续原目标，或先撤销未开始写入的计划再更换仓库');
     let target:TargetIdentity={owner:parsed.owner,repo:parsed.repo,id:request.expectedId};
     if(request.mode==='existing') {
       const identity=await githubClient.repository(parsed.owner,parsed.repo,token,request.expectedId);
       target={id:identity.id,owner:identity.owner,repo:identity.repo,private:identity.private};
     }
     if(repo.uploadTarget && sameTarget(repo.uploadTarget,target))throw new Error('这是当前固定仓库，请使用更新或修改仓库名称');
+    // A known name collision must not reserve a switch or lock the source.
+    if(request.mode==='create'&&!pending?.result){
+      let exists;
+      try{exists=await githubClient.repository(parsed.owner,parsed.repo,token);}
+      catch(error){if(!(error instanceof GitHubError)||error.status!==404)throw error;}
+      if(exists)throw new RepositoryAlreadyExistsError(exists);
+    }
+    let newReservation=false;
     if(!pending) {
       const source=sourceOf(repo);
       const reservation=await accountRegistry.reserveSwitch(source,target,request.branch,repo.uploadTarget || repo.forkTarget,token,operationSignal(),repo.latestCommitSha);
       pending={request:{...request,token:undefined} as Omit<SwitchRequest,'token'>,reservationId:reservation.id,sourceSha:repo.latestCommitSha,sourceBranch:source.branch,oldTarget:repo.uploadTarget || repo.forkTarget};
-      patchRepo(repo.id,{pendingSwitch:pending});
+      patchRepo(repo.id,{pendingSwitch:pending});newReservation=true;
     }
     if(!pending.result) {
       if(request.mode==='create') {
-        const created=await githubClient.ensurePrivateRepo(token,parsed.repo,repo.description,repo.remark);
-        if(created.alreadyExisted)throw new Error('目标仓库已存在。请改选“选择已有仓库”，对比文件后继续原另存任务；不会自动覆盖。');
+        let created;
+        try {
+          created=await githubClient.ensurePrivateRepo(token,parsed.repo,repo.description,repo.remark);
+          if(created.alreadyExisted)throw new RepositoryAlreadyExistsError({...created,private:true});
+        } catch(error) {
+          // A deterministic creation collision occurred before any file write.
+          if(newReservation&&error instanceof RepositoryAlreadyExistsError){
+            try{await accountRegistry.cancelSwitch(sourceOf(repo),pending.reservationId,token,signal);patchRepo(repo.id,{pendingSwitch:undefined});}
+            catch(cleanup){throw new Error(`同名仓库已存在；另存预留撤销未完成，请使用“撤销未完成另存计划”重试：${(cleanup as Error).message}`);}
+          }
+          throw error;
+        }
         target={id:created.id,owner:created.owner,repo:created.repo,private:true};
         // Persist its ID before starting any file write. A retry validates this identity.
         pending={...pending,request:{...pending.request,mode:'existing',name:`${target.owner}/${target.repo}`,expectedId:target.id}};
@@ -1971,6 +1990,8 @@ export default config;
       }
       const files=await versionFiles(repo,version);
       signal.throwIfAborted();
+      await accountRegistry.markSwitchWriting(sourceOf(repo),pending.reservationId,target,token,signal);
+      pending={...pending,writeStarted:true};patchRepo(repo.id,{pendingSwitch:pending});
       const result=await githubClient.push(target.owner,target.repo,request.branch,token,files,`Save and switch ${sourceOf(repo).repo} @ ${pending.sourceSha}`,repo.description,repo.remark,sourceOf(repo).url,{rebaseOnConflict:true,expectedRepoId:target.id});
       pending={...pending,result,manifest:{tree:version?.tree||repo.tree,commitMessage:version?.commitMessage||repo.commitMessage,commitAuthor:version?.commitAuthor||repo.commitAuthor,commitDate:version?.commitDate||repo.commitDate}};patchRepo(repo.id,{pendingSwitch:pending});
     }
@@ -2004,10 +2025,27 @@ export default config;
     switchLock.current=true;setSwitchBusy(true);setSwitchError('');beginGithubOperation();
     try {
       const token=switchToken.trim()||globalToken||repo.uploadTarget?.token||repo.token||'';
-      const target=parseRepository(switchName);const result=await githubClient.inspectImportTarget({...target,branch:switchBranch},token);
+      const user=await githubApi('/user',token);const target=switchTarget(switchName,user.login,'existing');const result=await githubClient.inspectImportTarget({...target,branch:switchBranch},token);
       assertDestinationBranch(repo,{...result.identity,branch:switchBranch});
       setSwitchComparison({id:result.identity.id,diff:compareImportTrees(repo.pendingSwitch?.manifest?.tree || repo.tree,result.tree),head:result.commitSha,branch:switchBranch,name:switchName});
     }catch(error){setSwitchError((error as Error).message);}
+    finally{switchLock.current=false;setSwitchBusy(false);}
+  };
+  const cancelPendingSwitch = async () => {
+    const project=reposRef.current.find(item=>item.id===switchProjectId),pending=project?.pendingSwitch;
+    if(!project||!pending||switchLock.current)return;
+    if(pending.result||pending.writeStarted){setSwitchError('本任务已进入写入／验证阶段，请比较目标后继续完成，避免丢失已上传版本的记录。');return;}
+    if(!await appDialog.confirm(`撤销另存计划 ${pending.request.name}:${pending.request.branch}？只移除本地及账号中的这条待办，原固定仓库与分支、源码和历史保留。目标仓库即使已有文件也不会被删除；旧版本任务可能已留下副本，请自行核对。`))return;
+    switchLock.current=true;setSwitchBusy(true);setSwitchError('');beginGithubOperation();
+    try{
+      const token=switchToken.trim()||globalToken||project.uploadTarget?.token||project.token||'';
+      await accountRegistry.cancelSwitch(sourceOf(project),pending.reservationId,token,operationSignal(),true);
+      const current=reposRef.current.find(item=>item.id===project.id);
+      if(current?.pendingSwitch?.reservationId===pending.reservationId)patchRepo(project.id,{pendingSwitch:undefined});
+      await flushCredentials();setSwitchMode('create');setSwitchName(`${sourceOf(project).repo}-copy`);setSwitchComparison(null);
+      logOperation('撤销另存计划','success',project,`已撤销待办 ${pending.request.name}:${pending.request.branch}；原固定关系保留，未删除仓库或源码。`,'撤销账号预留');
+      appDialog.notify('另存计划已撤销，原固定仓库和文件保留。');
+    }catch(error){logOperation('撤销另存计划',operationSignal().aborted?'cancelled':'error',project,(error as Error).message,'撤销账号预留',error);setSwitchError((error as Error).message);}
     finally{switchLock.current=false;setSwitchBusy(false);}
   };
   const submitSwitch = async (event:React.FormEvent) => {
@@ -2019,7 +2057,12 @@ export default config;
     }
     switchLock.current=true;setSwitchBusy(true);setSwitchError('');beginGithubOperation();
     try{const message=await performSwitch(repo,{mode:switchMode,name:switchName,branch:switchBranch,token:switchToken.trim()||globalToken||repo.uploadTarget?.token||repo.token||'',purge:switchPurge,expectedId:repo.pendingSwitch?.request.expectedId || switchComparison?.id});setSwitchProjectId(null);appDialog.notify(message);}
-    catch(error){logOperation('另存并切换固定仓库',operationSignal().aborted?'cancelled':'error',repo,(error as Error).message,'另存切换',error);setSwitchError((error as Error).message);const current=reposRef.current.find(item=>item.id===repo.id);if(current?.pendingSwitch){setSwitchMode(current.pendingSwitch.request.mode);setSwitchName(current.pendingSwitch.request.name);}}
+    catch(error){logOperation('另存并切换固定仓库',operationSignal().aborted?'cancelled':'error',repo,`本次另存目标 ${switchName}:${switchBranch}；${(error as Error).message}`,'另存切换',error);setSwitchError((error as Error).message);const current=reposRef.current.find(item=>item.id===repo.id);
+      if(error instanceof RepositoryAlreadyExistsError){
+        const name=`${error.target.owner}/${error.target.repo}`;setSwitchMode('existing');setSwitchName(name);setSwitchComparison(null);
+        if(current?.pendingSwitch)patchRepo(repo.id,{pendingSwitch:{...current.pendingSwitch,request:{...current.pendingSwitch.request,mode:'existing',name,expectedId:error.target.id}}});
+      }else if(current?.pendingSwitch){setSwitchMode(current.pendingSwitch.request.mode);setSwitchName(current.pendingSwitch.request.name);}
+    }
     finally{switchLock.current=false;setSwitchBusy(false);}
   };
 
@@ -4834,6 +4877,8 @@ Note: 此压缩包可直接解压至手机文件管理器或 APK 存储目录中
             <label className="flex gap-2 items-start"><input type="checkbox" checked={switchPurge} disabled={switchBusy} onChange={event=>setSwitchPurge(event.target.checked)} />全部验证成功后清理本次版本的本地源码，保留快照</label>
             {switchMode==='existing'&&<button type="button" disabled={switchBusy} onClick={compareSwitch} className="px-3 py-2 border border-[#DFD8CE] rounded-xl text-[#5D6F5A]">比较新目标代码</button>}
             {switchComparison&&<p role="status" className="text-[#5D6F5A]">新增 {switchComparison.diff.added.length} · 修改 {switchComparison.diff.modified.length} · 删除 {switchComparison.diff.removed.length}。确认后仅更新 {switchComparison.branch}，保留提交历史。</p>}
+            {project.pendingSwitch&&<p className="text-[#7A7367]">关闭窗口会保留待办。{project.pendingSwitch.writeStarted?'任务已开始写入，请比较后继续。':'未开始写入的计划可以撤销；旧版本任务撤销时也不会删除目标仓库内容。'}</p>}
+            {project.pendingSwitch&&!project.pendingSwitch.result&&!project.pendingSwitch.writeStarted&&<button type="button" disabled={switchBusy} onClick={()=>void cancelPendingSwitch()} className="self-start px-3 py-2 border border-[#DFD8CE] rounded-xl text-[#8C5D54]">撤销未完成另存计划</button>}
             {project.pendingSwitch?.result&&<p className="text-[#5D6F5A]">文件已上传并验证；继续只补存切换记录，不会再次上传。</p>}
             {switchError&&<p role="alert" className="text-[#8C5D54] whitespace-pre-wrap break-words">{switchError}</p>}
             <div className="flex flex-wrap justify-end gap-2 pt-3 border-t border-[#EDE7DF]">{switchBusy?<button type="button" disabled={isCancelling} onClick={cancelGithubOperation} className="px-3 py-2 border border-[#DFD8CE] rounded-xl">{isCancelling?'正在取消…':'取消剩余操作'}</button>:<><button type="button" onClick={()=>setSwitchProjectId(null)} className="px-3 py-2 bg-[#EFECE6] rounded-xl">关闭另存窗口</button><button type="submit" className="px-3 py-2 bg-[#8E9F8B] text-white rounded-xl">{project.pendingSwitch?.result?'继续完成切换':'确认另存并切换'}</button></>}</div>

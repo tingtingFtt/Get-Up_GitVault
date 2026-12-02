@@ -63,3 +63,30 @@ test('a native scan proof is scoped to the operation and invalidated by metadata
  scanned[0].sha=old;assert.equal(hasCurrentNativeScan(scanned[0],signal),false);
  assert.equal(hasCurrentNativeScan(scanned[1],new AbortController().signal),false);
 });
+
+function enableNativeFallback(){
+ const head='a'.repeat(40),tree='b'.repeat(40),original=globalThis.fetch;let pushes=0;
+ mock.method(nativeGitBridge,'addListener',async()=>({remove:async()=>{}}));mock.method(nativeGitBridge,'prepareUpload',async()=>{});mock.method(nativeGitBridge,'appendDocuments',async()=>{});mock.method(nativeGitBridge,'release',async()=>{});
+ mock.method(nativeGitBridge,'transfer',async(options:any)=>{assert.equal(options.branch,'dev');assert.equal(options.expectedRepoId,77);assert.ok(options.files.every((f:any)=>!('content' in f)));pushes++;current=head;return {verified:true,repoId:77,branch:'dev',commitSha:head,treeSha:tree};});
+ globalThis.fetch=async(input,init={})=>{const path=new URL(String(input)).pathname;if(path.endsWith('/git/commits/'+head))return reply({tree:{sha:tree}});if(path.endsWith('/git/trees/'+tree))return reply({tree:files.map(file=>({path:file.path,sha:file.sha,mode:file.mode,type:'blob'}))});return original(input,init);};
+ return {get pushes(){return pushes;}};
+}
+test('a native small-update tree timeout resumes through Git before publishing any REST ref',async()=>{
+ const native=enableNativeFallback(),base=globalThis.fetch;let trees=0;
+ globalThis.fetch=async(input,init={})=>{if(String(input).endsWith('/git/trees')&&init.method==='POST'){trees++;return reply({message:'Sorry, your request timed out. input was too large. Consider building the tree incrementally'},422);}return base(input,init);};
+ const result=await githubClient.push('me','project','dev','token',files,'small update');
+ assert.ok(result.verified);assert.equal(native.pushes,1);assert.equal(trees,1);assert.ok(!calls.some(c=>c.method==='PATCH'));assert.ok(calls.filter(c=>c.path==='/repos/me/project').length>=2);assert.equal(scans,1);
+});
+test('a native tree connection failure falls back once but a validation error never changes channels',async()=>{
+ const native=enableNativeFallback(),base=globalThis.fetch;
+ globalThis.fetch=async(input,init={})=>{if(String(input).endsWith('/git/trees')&&init.method==='POST')throw new TypeError('Failed to fetch');return base(input,init);};
+ assert.ok((await githubClient.push('me','project','dev','token',files,'recover')).verified);assert.equal(native.pushes,1);
+});
+test('unrelated 422 tree validation failures retain the error and never invoke native recovery',async()=>{
+ const base=globalThis.fetch;globalThis.fetch=async(input,init={})=>String(input).endsWith('/git/trees')&&init.method==='POST'?reply({message:'Invalid tree entry'},422):base(input,init);
+ await assert.rejects(githubClient.push('me','project','dev','token',files,'invalid'),/Invalid tree entry/);assert.ok(!calls.some(c=>c.method==='PATCH'));
+});
+test('large snapshot updates bypass REST tree planning and use the native batch path',async()=>{
+ files=Array.from({length:600},(_,i)=>({path:'file-'+i,sha:changed,size:3,mode:'100644',content:'',isBase64:true,nativeRef:{version:'current',path:'file-'+i}}));const native=enableNativeFallback();
+ assert.ok((await githubClient.push('me','project','dev','token',files,'large')).verified);assert.equal(native.pushes,1);assert.equal(scans,0);assert.equal(reads.length,0);assert.ok(!calls.some(c=>c.path.endsWith('/git/commits/parent')));assert.ok(calls.every(c=>c.method==='GET'));
+});

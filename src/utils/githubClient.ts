@@ -47,6 +47,9 @@ function headers(token?: string, raw = false): Record<string, string> {
     ...(token ? { Authorization: `Bearer ${token}` } : {}),
   };
 }
+export class RepositoryAlreadyExistsError extends Error {
+  constructor(public target:{id?:number;owner:string;repo:string;private?:boolean}) {super(`目标仓库 ${target.owner}/${target.repo} 已存在${target.private?'（私有）':'（公开）'}，请选择已有仓库并比较后继续；未覆盖仓库。`);}
+}
 export class TargetRepositoryError extends GitHubError {
   constructor(public health: TargetHealth, status: number) { super(health.message, status, health.status === 'limited'); }
 }
@@ -474,7 +477,7 @@ export const githubClient = {
     const composed = [description?.trim(), remark ? `[备注: ${remark.trim()}]` : '', '[GitVault 托管]'].filter(Boolean).join(' ').slice(0, 350);
     try {
       const existing = await json(root(user.login, name), token);
-      if (!existing.private) throw new Error('目标仓库已存在且为公开仓库，请选择其他名称或使用指定仓库上传');
+      if (!existing.private) throw new RepositoryAlreadyExistsError({id:existing.id,owner:existing.owner?.login||user.login,repo:existing.name||name,private:false});
       return { id: existing.id as number | undefined, owner: user.login, repo: existing.name, defaultBranch: existing.default_branch, htmlUrl: existing.html_url, alreadyExisted: true };
     } catch (error) { if (!(error instanceof GitHubError) || error.status !== 404) throw error; }
     const created = await json('/user/repos', token, body('POST', { name, description: composed, private: true, auto_init: true }));
@@ -515,7 +518,7 @@ export const githubClient = {
       if(parent&&!parentTree){const commit=await json(`${base}/git/commits/${parent}`,token,{},signal);parentTree=commit.tree.sha;for(const item of await getTree(targetOwner,targetRepo,parentTree,token,signal))existing.set(item.path,item);}
     };
     let lightUpdate=false;
-    if(gitServiceConfig().mode==='native'&&parent){
+    if(gitServiceConfig().mode==='native'&&parent&&allFiles.length<=512){
       trace.phase('规划小范围更新');await loadParent();
       const planned=[];
       for(const file of allFiles){const checked=file.nativeRef?{sha:file.sha,size:file.size}:await verifiedBlobSha(file,signal);planned.push({path:file.path,sha:checked.sha,size:checked.size,mode:file.mode||'100644'});}
@@ -525,7 +528,7 @@ export const githubClient = {
         progress(`小范围更新：新增 ${delta.added.length} · 修改 ${delta.modified.length} · 删除 ${delta.removed.length}，使用增量 API，跳过 Git 对象包…`);
       }
     }
-    if (gitServiceConfig().mode !== 'rest'&&!lightUpdate) {
+    const pushViaGit = async () => {
       if (!Number.isSafeInteger(identity.id) || !identity.id || identity.id <= 0) throw new Error('目标仓库缺少可信 ID，未开始 Git 推送');
       progress(`正在通过 Git 推送 ${allFiles.length} 个文件到 ${targetOwner}/${targetRepo}:${branch}…`);
       const prepared: CachedFile[] = [];
@@ -542,7 +545,10 @@ export const githubClient = {
       const blobs = tree.filter(item => item.type === 'blob'), expected = new Map(prepared.map(file => [file.path, file]));
       if (committed.tree.sha !== result.treeSha || blobs.length !== prepared.length || tree.some(item => item.type === 'commit') || blobs.some(item => item.sha !== expected.get(item.path)?.sha || item.mode !== (expected.get(item.path)?.mode || '100644')) || await readHead() !== result.commitSha) throw new Error('Git 推送后的文件或分支校验失败，本地缓存已保留，请检查目标最新提交');
       return { success: true, verified: true, repoPrivate: identity.private as boolean | undefined, repoId: identity.id, commitSha: result.commitSha as string, treeSha: result.treeSha as string, branch, owner: targetOwner, repo: targetRepo, htmlUrl: `https://github.com/${targetOwner}/${targetRepo}/tree/${branch}`, uploadedFilesCount: files.length, ...(localFiles?{localFiles}:{}) };
-    }
+    };
+    if (gitServiceConfig().mode !== 'rest'&&!lightUpdate) return pushViaGit();
+    let failedNativeTree:unknown;let publishing=false;
+    try {
     trace.phase('比较目标并合并上传文件（含排队等待）');
     await loadParent();
     let done = 0;
@@ -555,6 +561,8 @@ export const githubClient = {
         try { return await json(`${base}/git/${kind}`, token, body('POST', payload), signal); }
         catch (error) {
           signal.throwIfAborted();
+          // Switch channels only for an object-tree failure, before any ref write.
+          if(kind==='trees'&&lightUpdate&&(temporaryConnectionFailure(error)||error instanceof GitHubError&&!error.rateLimited&&error.status===422&&/timed out|too large|building the tree|input.*large/i.test(error.message))){failedNativeTree=error;throw error;}
           if (!temporaryConnectionFailure(error)) throw error;
           // Content-addressed objects can be recovered by their expected SHA.
           // An unreadable remote is never treated as an absent object.
@@ -651,8 +659,8 @@ export const githubClient = {
         if (expectedParent) {
           const current = await readHead();
           if (current !== expectedParent && current !== commit.sha) moved = current;
-          else if (current !== commit.sha) await json(`${base}/git/refs/heads/${refPath(branch)}`, token, body('PATCH', { sha: commit.sha, force: false }), signal);
-        } else await json(`${base}/git/refs`, token, body('POST', { ref: `refs/heads/${branch}`, sha: commit.sha }), signal);
+          else if (current !== commit.sha) { publishing=true;await json(`${base}/git/refs/heads/${refPath(branch)}`, token, body('PATCH', { sha: commit.sha, force: false }), signal); }
+        } else {publishing=true;await json(`${base}/git/refs`, token, body('POST', { ref: `refs/heads/${branch}`, sha: commit.sha }), signal);}
       } catch (error) {
         signal.throwIfAborted();
         if (error instanceof GitHubError && error.status < 500 && ![408, 409, 422].includes(error.status)) throw error;
@@ -684,6 +692,14 @@ export const githubClient = {
       progress('目标分支出现新提交，正在接续最新历史创建覆盖更新…');
     }
     throw new Error('目标分支持续变化，已停止重试并保留本地文件');
+    } catch(error) {
+      signal.throwIfAborted();
+      if(!failedNativeTree||error!==failedNativeTree||publishing)throw error;
+      trace.phase('REST 文件树失败，核验仓库后恢复原生 Git');
+      progress('增量 API 文件树处理失败；尚未更新目标分支，正在改用原生 Git，保留原分支和历史…');
+      await githubClient.repository(targetOwner,targetRepo,token,identity.id,signal);
+      return pushViaGit();
+    }
     }).then(result=>{branchStatus.invalidate(result.owner,result.repo,result.branch);return result;});
   },
 

@@ -37,6 +37,7 @@ export function shouldUseNativeBlobDelta(entries:SizedEntry[],missing:SizedEntry
 }
 /** Only updates to an existing destination; cold uploads remain native Git. */
 export function shouldUseNativePushDelta(previous:FileIdentity[],next:FileIdentity[]){
+ if(previous.length>512||next.length>512)return false;
  const plan=planFileChanges(previous,next),paths=new Set([...plan.added,...plan.modified]);
  const changed=next.filter(file=>paths.has(file.path));
  return plan.added.length+plan.modified.length+plan.removed.length<=32&&changed.every(file=>Number.isSafeInteger(file.size)&&file.size!>=0)&&changed.reduce((sum,file)=>sum+file.size!,0)<=16*1024*1024;

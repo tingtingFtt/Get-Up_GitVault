@@ -17,7 +17,7 @@ const fixture = {
   tree: [{ path: 'folder/'.repeat(20) + 'source.ts', sha: 'audit-blob', type: 'blob', mode: '100644', size: 100 }],
   backups: [{ id: 'audit-backup', branch: 'main', versionNumber: 1, tag: 'very-long-version-tag-'.repeat(8), annotation: '历史版本说明'.repeat(15), commitSha: 'audit-old', commitMessage: 'old', commitAuthor: 'author', commitDate: '2026-10-15T00:00:00Z', backedUpAt: '2026-10-15T00:00:00Z', tree: [], isCachePurged: true }],
 };
-const scenarios = ['authors', 'authors-selected', 'authors-import', 'dashboard', 'boot-loading', 'render-error', 'projects-large', 'projects', 'check-running', 'check-error', 'check-source-issues', 'check-primary', 'check-upstream-error', 'workbench', 'history', 'changelog', 'add', 'import', 'private', 'fork', 'push', 'folders', 'metadata', 'storage', 'settings', 'git-service', 'backup', 'apk', 'batch-fork', 'batch-update', 'batch-sync', 'batch-upload', 'import-match', 'import-compare', 'import-files', 'import-error', 'import-unconfirmed', 'import-search-empty', 'import-search', 'import-search-error', 'import-search-running', 'import-search-cancelled', 'remote-target', 'remote-target-error', 'remote-target-detached', 'operation-logs', 'operation-logs-error', 'batch-upload-running', 'batch-upload-limited', 'batch-upload-error', 'batch-upload-cancelled', 'switch-create', 'switch-existing', 'switch-error', 'switch-pending', 'switch-history', 'app-confirm', 'app-prompt', 'task-recovery', 'release', 'records-storage-error', 'records-large', 'records-startup-error'];
+const scenarios = ['authors', 'authors-selected', 'authors-import', 'dashboard', 'boot-loading', 'render-error', 'projects-large', 'projects', 'check-running', 'check-error', 'check-source-issues', 'check-primary', 'check-upstream-error', 'workbench', 'history', 'changelog', 'add', 'import', 'private', 'fork', 'push', 'folders', 'metadata', 'storage', 'settings', 'git-service', 'backup', 'apk', 'batch-fork', 'batch-update', 'batch-sync', 'batch-upload', 'import-match', 'import-compare', 'import-files', 'import-error', 'import-unconfirmed', 'import-search-empty', 'import-search', 'import-search-error', 'import-search-running', 'import-search-cancelled', 'remote-target', 'remote-target-error', 'remote-target-detached', 'operation-logs', 'operation-logs-error', 'batch-upload-running', 'batch-upload-limited', 'batch-upload-error', 'batch-upload-cancelled', 'switch-create', 'switch-existing', 'switch-error', 'switch-pending', 'switch-unwritten', 'switch-writing', 'switch-history', 'app-confirm', 'app-prompt', 'task-recovery', 'release', 'records-storage-error', 'records-large', 'records-startup-error'];
 const widths = [320, 375, 480, 640, 768, 1024, 1440];
 const mockBlob = createHash('sha1').update('blob 3\0new').digest('hex');
 // Inject before the production bundle: real UI interactions, synthetic GitHub reads only.
@@ -53,6 +53,7 @@ if (new URLSearchParams(location.search).has('audit-import') || new URLSearchPar
   window.__auditTarget = target;
   const switchScene=new URLSearchParams(location.search).get('audit-switch');
   if(switchScene==='switch-pending')fixture.pendingSwitch={reservationId:'audit',sourceSha:fixture.latestCommitSha,sourceBranch:fixture.branch,oldTarget:target,request:{mode:'existing',name:target.owner+'/new-'+target.repo,branch:target.branch,purge:false},result:{verified:true,repoId:99,owner:target.owner,repo:'new-'+target.repo,branch:target.branch,commitSha:'saved-new',htmlUrl:'https://github.com/example/new'}};
+  if(switchScene==='switch-unwritten'||switchScene==='switch-writing')fixture.pendingSwitch={reservationId:'audit',sourceSha:fixture.latestCommitSha,sourceBranch:fixture.branch,oldTarget:target,writeStarted:switchScene==='switch-writing',request:{mode:'create',name:'new-'+target.repo,branch:target.branch,purge:false}};
   if(switchScene==='switch-history')fixture.targetHistory=[{target:{id:98,owner:target.owner,repo:'old-'+target.repo},kind:'upload',bindings:{main:{branch:'release',updatedAt:'2026-10-16T00:00:00Z'}},changedAt:'2026-10-16T00:00:00Z'}];
 
   if(new URLSearchParams(location.search).has('audit-target')) fixture.privateRepoUrl = 'https://github.com/'+target.owner+'/'+target.repo;
@@ -64,7 +65,7 @@ if (new URLSearchParams(location.search).has('audit-import') || new URLSearchPar
     if (!url.includes('api.github.com') && !url.includes('codeload.github.com')) return original(input, init);
     if (init.method && init.method !== 'GET') throw new Error('Writes are prohibited in the layout audit');
     const reply = value => new Response(JSON.stringify(value), {headers:{'Content-Type':'application/json'}});
-    if(unconfirmed && path==='/user')return reply({login:target.owner});
+    if(path==='/user')return reply({login:target.owner});
     if(unconfirmed && path==='/repos/'+target.owner+'/'+fixture.repo && importScene==='search-empty')return new Response('{}',{status:404});
     if(unconfirmed && path==='/search/repositories'){
       if(importScene==='search-error')return new Response(JSON.stringify({message:'Resource not accessible '+ 'long-search-error-'.repeat(30)}),{status:403});
@@ -197,6 +198,8 @@ function inspect(doc, width, scenario) {
           for(let tries=0;tries<100&&!dialog.querySelector('[role="status"],[role="alert"]');tries++)await pause();
           if(!dialog.querySelector('[role="status"],[role="alert"]'))throw new Error('Missing switch comparison outcome');
         }
+        if(scenario==='switch-unwritten'&&!buttons(doc).some(button=>button.textContent.trim()==='撤销未完成另存计划'))throw new Error('Missing unwritten plan cancellation');
+        if(scenario==='switch-writing'&&buttons(doc).some(button=>button.textContent.trim()==='撤销未完成另存计划'))throw new Error('Writing plan must remain recoverable');
         if(scenario==='switch-history'){dialog.querySelector('summary').click();await pause();}
       } else if(scenario.startsWith('remote-target')) {
         await click(doc,'工作台'); await click(doc,'管理远端目标');

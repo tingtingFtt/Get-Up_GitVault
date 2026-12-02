@@ -1918,3 +1918,32 @@ test('author discovery hands selected default-branch links to the existing batch
  try{await click('作者仓库');await waitFor(()=>document.querySelectorAll('[aria-label^="作者仓库 source/"]').length===2);await click('一键选择未导入');await click('导入选中链接');const field=document.querySelector<HTMLTextAreaElement>('[aria-label="批量仓库链接"]')!;assert.equal(field.value,'https://github.com/source/other');assert.equal(storedProjects().length,1);assert.equal(storedProjects()[0].repo,'project');assert.ok(!requests.some(r=>r.payload));await click('关闭');await click('选择全部筛选结果');await click('导入选中链接');assert.equal(document.querySelector<HTMLTextAreaElement>('[aria-label="批量仓库链接"]')!.value.split('\n').length,2);}
  finally{await authorStorage.remove(987);}
 });
+
+test('HTTP a public name collision offers comparison before reserving and then switches only the selected branch',async()=>{
+ const server=accountHttpFixture();await enterWorkbench();await click('分叉与私有仓');await click('立即新建私人仓库并上传');await waitFor(()=>alerts.some(m=>m.includes('已验证完整上传')));const saved=storedProjects()[0],oldHead=server.repositories.get('project')!.refs.get('develop');
+ server.repositories.set('public-copy',{id:999,name:'public-copy',refs:new Map([['main','init']]),fork:false,private:false,description:''});
+ await click('分叉与私有仓');await click('另存并切换固定仓库');await setField(document.querySelector<HTMLInputElement>('[aria-label="另存目标仓库"]')!,'public-copy');await click('确认另存并切换');await waitFor(()=>document.querySelector<HTMLSelectElement>('[aria-label="另存方式"]')?.value==='existing');
+ assert.equal(storedProjects()[0].pendingSwitch,undefined);assert.equal(server.document().projects[0].switchReservation,undefined);assert.equal(storedProjects()[0].uploadTarget.id,saved.uploadTarget.id);
+ await click('比较新目标代码');await waitFor(()=>!!document.querySelector('[aria-label="另存并切换固定仓库"] [role=status]'));await click('确认另存并切换');await waitFor(()=>storedProjects()[0].uploadTarget.id===999);
+ assert.equal(server.repositories.get('project')!.refs.get('develop'),oldHead);assert.equal(server.repositories.get('public-copy')!.refs.get('main'),'init');assert.equal(storedProjects()[0].uploadTarget.branch,'develop');assert.equal(storedProjects()[0].targetHistory[0].target.id,saved.uploadTarget.id);
+});
+test('HTTP a reserved bare-name switch resumes as owner/repo after explicit comparison',async()=>{
+ const server=accountHttpFixture();await enterWorkbench();await click('分叉与私有仓');await click('立即新建私人仓库并上传');await waitFor(()=>alerts.some(m=>m.includes('已验证完整上传')));const saved=storedProjects()[0];
+ server.repositories.set('copy',{id:998,name:'copy',refs:new Map([['main','init']]),fork:false,private:false,description:''});
+ const source={owner:'source',repo:'project',url:'https://github.com/source/project',branch:'develop'};beginGithubOperation();const lease=await accountRegistry.reserveSwitch(source,{owner:'destination',repo:'copy'},'develop',saved.uploadTarget,'fake-test-token');
+ await reloadProject({...saved,pendingSwitch:{reservationId:lease.id,sourceSha:saved.latestCommitSha,sourceBranch:'develop',oldTarget:saved.uploadTarget,request:{mode:'create',name:'copy',branch:'develop',purge:false}}});await enterWorkbench();await click('分叉与私有仓');await click('另存并切换固定仓库');
+ await setField(document.querySelector<HTMLSelectElement>('[aria-label="另存方式"]')!,'existing');await setField(document.querySelector<HTMLInputElement>('[aria-label="另存目标仓库"]')!,'destination/copy');await click('比较新目标代码');await waitFor(()=>!!document.querySelector('[aria-label="另存并切换固定仓库"] [role=status]'));await click('确认另存并切换');await waitFor(()=>storedProjects()[0].uploadTarget.id===998);assert.equal(storedProjects()[0].pendingSwitch,undefined);
+});
+test('HTTP abandoning an unwritten switch releases local and cloud locks without removing either repository',async()=>{
+ const server=accountHttpFixture();await enterWorkbench();await click('分叉与私有仓');await click('立即新建私人仓库并上传');await waitFor(()=>alerts.some(m=>m.includes('已验证完整上传')));const saved=storedProjects()[0];
+ const source={owner:'source',repo:'project',url:'https://github.com/source/project',branch:'develop'};beginGithubOperation();const lease=await accountRegistry.reserveSwitch(source,{owner:'destination',repo:'copy'},'develop',saved.uploadTarget,'fake-test-token');
+ server.repositories.set('copy',{id:997,name:'copy',refs:new Map([['main','init']]),fork:false,private:false,description:''});
+ await reloadProject({...saved,pendingSwitch:{reservationId:lease.id,sourceSha:saved.latestCommitSha,sourceBranch:'develop',oldTarget:saved.uploadTarget,request:{mode:'create',name:'copy',branch:'develop',purge:false}}});await enterWorkbench();await click('分叉与私有仓');await click('另存并切换固定仓库');await click('撤销未完成另存计划');await waitFor(()=>storedProjects()[0].pendingSwitch===undefined);
+ assert.equal(server.document().projects[0].switchReservation,undefined);assert.equal(storedProjects()[0].uploadTarget.id,saved.uploadTarget.id);assert.equal(server.repositories.size,2);assert.equal((await localCache.getProjectFiles(saved.id,saved.latestCommitSha))[0].content,'new');assert.ok(server.sent.every(r=>r.method!=='DELETE'));
+});
+test('HTTP a repository appearing after preflight releases the new unwritten lease instead of locking uploads',async()=>{
+ const server=accountHttpFixture();await enterWorkbench();await click('分叉与私有仓');await click('立即新建私人仓库并上传');await waitFor(()=>alerts.some(m=>m.includes('已验证完整上传')));const saved=storedProjects()[0],base=globalThis.fetch;let checks=0;
+ globalThis.fetch=async(input,init={})=>{if(new URL(String(input)).pathname==='/repos/destination/racing-copy'&&(!init.method||init.method==='GET')&&++checks===2)server.repositories.set('racing-copy',{id:996,name:'racing-copy',refs:new Map([['main','init']]),fork:false,private:false,description:''});return base(input,init);};
+ await click('分叉与私有仓');await click('另存并切换固定仓库');await setField(document.querySelector<HTMLInputElement>('[aria-label="另存目标仓库"]')!,'racing-copy');await click('确认另存并切换');await waitFor(()=>document.querySelector<HTMLSelectElement>('[aria-label="另存方式"]')?.value==='existing');
+ assert.equal(storedProjects()[0].pendingSwitch,undefined);assert.equal(server.document().projects[0].switchReservation,undefined);assert.equal(storedProjects()[0].uploadTarget.id,saved.uploadTarget.id);assert.equal(server.repositories.get('racing-copy')!.refs.get('main'),'init');
+});

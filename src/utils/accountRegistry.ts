@@ -41,7 +41,7 @@ export interface AccountProject {
   updatedAt: string;
   primary?: boolean; sourceMode?: 'origin'|'target'; profile?: { tags: string[]; remark: string; description: string; updatedAt: string };
   history?: TargetHistory[];
-  switchReservation?: { id: string; from?: TargetIdentity; target: TargetIdentity; branch: string; sourceSha?: string; sourceBranch?: string; createdAt: string };
+  switchReservation?: { id: string; from?: TargetIdentity; target: TargetIdentity; branch: string; sourceSha?: string; sourceBranch?: string; createdAt: string; phase?: 'reserved'|'writing'; createdEntry?:boolean };
 }
 interface RegistryDocument { app: 'Get-Up_GitVault'; version: 1; account: string; projects: AccountProject[] }
 export function sameSource(a: ProjectSource, b: ProjectSource) {
@@ -58,7 +58,7 @@ const missing = (error: unknown) => error instanceof GitHubError && error.status
 const cleanTarget = (target: TargetIdentity) => ({id:target.id,owner:target.owner,repo:target.repo, ...(typeof target.private === 'boolean' ? {private:target.private} : {})});
 const validName = (value: unknown) => typeof value === 'string' && /^[\w.-]+$/.test(value);
 function cleanProject(project: AccountProject): AccountProject {
-  return { source: { owner: project.source.owner, repo: project.source.repo, url: `https://github.com/${project.source.owner}/${project.source.repo}`, branch: project.source.branch, repositoryId: project.source.repositoryId }, target: cleanTarget(project.target), kind: project.kind, state: project.state, createdByApp: !!project.createdByApp, reservationId: project.reservationId, branches: project.branches?.filter(branch => typeof branch === 'string'), bindings: Object.fromEntries(Object.entries(project.bindings).map(([branch, binding]) => [branch, { branch: binding.branch, sourceSha: binding.sourceSha, commitSha: binding.commitSha, originSha:binding.originSha, updatedAt: binding.updatedAt }])), updatedAt: project.updatedAt, primary: project.primary, sourceMode:project.sourceMode, profile: project.profile ? {tags: project.profile.tags.filter(tag => typeof tag === 'string'), remark: project.profile.remark, description: project.profile.description, updatedAt:project.profile.updatedAt} : undefined, history: project.history?.map(item => ({target:cleanTarget(item.target),kind:item.kind,bindings:cleanProject({...project,bindings:item.bindings,history:undefined,switchReservation:undefined}).bindings,changedAt:item.changedAt})), switchReservation: project.switchReservation ? {id:project.switchReservation.id,from:project.switchReservation.from ? cleanTarget(project.switchReservation.from) : undefined,target:cleanTarget(project.switchReservation.target),branch:project.switchReservation.branch,sourceSha:project.switchReservation.sourceSha,sourceBranch:project.switchReservation.sourceBranch,createdAt:project.switchReservation.createdAt} : undefined };
+  return { source: { owner: project.source.owner, repo: project.source.repo, url: `https://github.com/${project.source.owner}/${project.source.repo}`, branch: project.source.branch, repositoryId: project.source.repositoryId }, target: cleanTarget(project.target), kind: project.kind, state: project.state, createdByApp: !!project.createdByApp, reservationId: project.reservationId, branches: project.branches?.filter(branch => typeof branch === 'string'), bindings: Object.fromEntries(Object.entries(project.bindings).map(([branch, binding]) => [branch, { branch: binding.branch, sourceSha: binding.sourceSha, commitSha: binding.commitSha, originSha:binding.originSha, updatedAt: binding.updatedAt }])), updatedAt: project.updatedAt, primary: project.primary, sourceMode:project.sourceMode, profile: project.profile ? {tags: project.profile.tags.filter(tag => typeof tag === 'string'), remark: project.profile.remark, description: project.profile.description, updatedAt:project.profile.updatedAt} : undefined, history: project.history?.map(item => ({target:cleanTarget(item.target),kind:item.kind,bindings:cleanProject({...project,bindings:item.bindings,history:undefined,switchReservation:undefined}).bindings,changedAt:item.changedAt})), switchReservation: project.switchReservation ? {id:project.switchReservation.id,from:project.switchReservation.from ? cleanTarget(project.switchReservation.from) : undefined,target:cleanTarget(project.switchReservation.target),branch:project.switchReservation.branch,sourceSha:project.switchReservation.sourceSha,sourceBranch:project.switchReservation.sourceBranch,createdAt:project.switchReservation.createdAt,phase:project.switchReservation.phase,createdEntry:project.switchReservation.createdEntry} : undefined };
 }
 export class ExistingSourceError extends Error {
   constructor(public existing: AccountProject) { super(`账号已有同源目标 ${existing.target.owner}/${existing.target.repo}，请使用更新／同步，不可重复首次上传或分叉。`); }
@@ -70,6 +70,8 @@ function validateDocument(value: any, login: string): RegistryDocument {
     if (project.profile && (!Array.isArray(project.profile.tags) || typeof project.profile.remark !== 'string' || typeof project.profile.description !== 'string' || typeof project.profile.updatedAt !== 'string')) throw new Error('账号资料格式无效');
     if (project.history && (!Array.isArray(project.history) || project.history.some((item:any) => !validName(item.target?.owner) || !validName(item.target?.repo) || !item.bindings || !['upload','current','full'].includes(item.kind)))) throw new Error('旧仓库关系记录无效');
     if (project.switchReservation && (!validName(project.switchReservation.target?.owner) || !validName(project.switchReservation.target?.repo) || typeof project.switchReservation.id !== 'string')) throw new Error('待切换记录无效');
+    if(project.switchReservation?.phase!==undefined&&!['reserved','writing'].includes(project.switchReservation.phase))throw new Error('另存任务阶段无效');
+    if(project.switchReservation?.createdEntry!==undefined&&typeof project.switchReservation.createdEntry!=='boolean')throw new Error('另存任务来源标记无效');
     if (project.source.repositoryId !== undefined && (!Number.isSafeInteger(project.source.repositoryId) || project.source.repositoryId <= 0)) throw new Error('账号记录来源仓库 ID 无效');
     if (project.state === 'active' && (!Number.isSafeInteger(project.target.id) || project.target.id <= 0)) throw new Error('账号记录缺少目标仓库 ID，不能自动绑定');
     for (const binding of Object.values(project.bindings) as any[]) if (!binding || typeof binding.branch !== 'string' || !binding.branch) throw new Error('账号记录包含无效分支映射');
@@ -241,12 +243,27 @@ export function createAccountRegistry(api = githubApi, wait = retryDelay) {
         reservation = old.switchReservation; return document;
       }
       if (document.projects.some(item => !sameSource(item.source,source) && (equalTarget(item.target,target) || equalTarget(item.switchReservation?.target,target)))) throw new Error('新目标已绑定其他来源，不能覆盖');
-      reservation = {id:crypto.randomUUID(),from:old?.state==='active'?old.target:undefined,target:cleanTarget(target),branch,sourceSha,sourceBranch:source.branch,createdAt:new Date().toISOString()};
+      reservation = {phase:'reserved',createdEntry:!old,id:crypto.randomUUID(),from:old?.state==='active'?old.target:undefined,target:cleanTarget(target),branch,sourceSha,sourceBranch:source.branch,createdAt:new Date().toISOString()};
       const entry: AccountProject = old || {source,target:expected||target,kind:'upload',state:expected?.id?'active':'reserved',createdByApp:true,bindings:expected?{[source.branch]:{branch:(expected as TargetIdentity & {branch?:string}).branch || source.branch,updatedAt:reservation.createdAt}}:{},updatedAt:reservation.createdAt};
       return {...document,projects:[...document.projects.filter(item=>!sameSource(item.source,source)),{...entry,switchReservation:reservation}]};
     },signal);
     return reservation;
   };
+  // The registry CAS is the cross-device fence between abandonment and writes.
+  const markSwitchWriting = async (source:ProjectSource,id:string,target:TargetIdentity,token:string,signal=operationSignal()) => change(token,document=>{
+    if(!Number.isSafeInteger(target.id)||!target.id||target.id<=0)throw new Error('新目标缺少可信仓库 ID，未开始写入');
+    const old=document.projects.find(item=>sameSource(item.source,source)),lease=old?.switchReservation;
+    if(!lease||lease.id!==id||!equalTarget(lease.target,target))throw new Error('另存预留已改变，未开始写入；请重新读取任务');
+    return {...document,projects:document.projects.map(item=>item===old?{...item,switchReservation:{...lease,target:cleanTarget(target),phase:'writing' as const}}:item)};
+  },signal);
+  const cancelSwitch = async (source:ProjectSource,id:string,token:string,signal=operationSignal(),allowLegacy=false) => change(token,document=>{
+    const old=document.projects.find(item=>sameSource(item.source,source)),lease=old?.switchReservation;
+    if(!lease)return document;
+    if(lease.id!==id)throw new Error('另存任务已被其他设备更换，未撤销新任务');
+    if(lease.phase==='writing'||!lease.phase&&!allowLegacy)throw new Error('另存已进入写入阶段或阶段无法确认，请比较目标后继续；未删除任何仓库');
+    const createdEntry=lease.createdEntry===true||!lease.phase&&old!.state==='reserved'&&!old!.reservationId&&!Object.keys(old!.bindings).length;
+    return {...document,projects:createdEntry?document.projects.filter(item=>item!==old):document.projects.map(item=>item===old?{...item,switchReservation:undefined}:item)};
+  },signal);
   const completeSwitch = async (project: AccountProject, reservationId: string, token: string, signal = operationSignal()) => change(token,document => {
     const old = document.projects.find(item=>sameSource(item.source,project.source));
     if (old && !old.switchReservation && equalTarget(old.target,project.target)) return document;
@@ -339,6 +356,6 @@ export function createAccountRegistry(api = githubApi, wait = retryDelay) {
     }
     return {login:account.login,recorded,legacy,incomplete,blocked};
   };
-  return { read, save, reserve, reserveSwitch, completeSwitch, remove, candidates, discover, search, invalidate: () => { epoch++;discoveryEpoch++;taskAccounts=new WeakMap(); } };
+  return { read, save, reserve, reserveSwitch, markSwitchWriting, cancelSwitch, completeSwitch, remove, candidates, discover, search, invalidate: () => { epoch++;discoveryEpoch++;taskAccounts=new WeakMap(); } };
 }
 export const accountRegistry = createAccountRegistry();

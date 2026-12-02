@@ -26,3 +26,10 @@ test('native small deltas avoid a cold full pack while large, unknown-size and i
  assert.equal(shouldUseNativeBlobDelta(entries,[{}]),false);
  assert.equal(shouldUseNativeBlobDelta(entries,Array.from({length:33},()=>({size:0}))),false);
 });
+
+test('small native updates do not use full-tree REST writes for a large snapshot',async()=>{
+ const {shouldUseNativePushDelta}=await import('../src/utils/transferPlan');
+ const files=Array.from({length:3780},(_,i)=>({path:'file-'+i,sha:'a',size:100}));
+ assert.equal(shouldUseNativePushDelta(files,files.map((f,i)=>i===0?{...f,sha:'b'}:f)),false);
+ assert.equal(shouldUseNativePushDelta(files.slice(0,20),files.slice(0,20).map((f,i)=>i===0?{...f,sha:'b'}:f)),true);
+});

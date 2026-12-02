@@ -1,4 +1,5 @@
 package com.gitvault.app;
+import androidx.documentfile.provider.ManagedDocumentListing;
 
 import android.app.UiAutomation;
 import android.content.Context;
@@ -84,6 +85,16 @@ public class ManagedMediaInputTest {
         try {
             granted=authorizeTestDirectory(context,automation,scenario,"GV-media-"+UUID.randomUUID().toString().substring(0,8));
             selected=DocumentFile.fromTreeUri(context,granted);assertNotNull(selected);assertTrue(selected.canRead());assertTrue(selected.canWrite());
+            // Exercise the indexed directory wrappers against the real provider,
+            // including nested creation, mutation and refreshed metadata.
+            DocumentFile probe=selected.createDirectory("metadata-index");assertNotNull(probe);
+            DocumentFile indexed=null;for(DocumentFile child:ManagedDocumentListing.list(context,selected,()->{}))if("metadata-index".equals(child.getName()))indexed=child;
+            assertNotNull(indexed);assertTrue(indexed.isDirectory());assertFalse(indexed.isFile());
+            DocumentFile nested=indexed.createDirectory("nested");assertNotNull(nested);DocumentFile text=nested.createFile("application/x-gitvault-source","source.txt");assertNotNull(text);
+            byte[] metadataBody="metadata-index-test".getBytes(java.nio.charset.StandardCharsets.UTF_8);try(OutputStream output=context.getContentResolver().openOutputStream(text.getUri(),"wt")){assertNotNull(output);output.write(metadataBody);}
+            DocumentFile[] listed=nested.listFiles();assertEquals(1,listed.length);assertEquals(metadataBody.length,listed[0].length());assertTrue(listed[0].isFile());assertTrue(listed[0].renameTo("renamed.txt"));assertEquals("renamed.txt",listed[0].getName());
+            try(InputStream input=context.getContentResolver().openInputStream(listed[0].getUri())){assertArrayEquals(metadataBody,input.readAllBytes());}
+            assertTrue(indexed.delete());assertNull(selected.findFile("metadata-index"));
             File synthetic=new File(home,"with-location.jpg");Bitmap bitmap=Bitmap.createBitmap(16,16,Bitmap.Config.ARGB_8888);
             try(OutputStream output=new FileOutputStream(synthetic)){assertTrue(bitmap.compress(Bitmap.CompressFormat.JPEG,95,output));}finally{bitmap.recycle();}
             ExifInterface exif=new ExifInterface(synthetic.getAbsolutePath());exif.setAttribute(ExifInterface.TAG_GPS_LATITUDE,"1/1,2/1,3/1");exif.setAttribute(ExifInterface.TAG_GPS_LATITUDE_REF,"N");exif.setAttribute(ExifInterface.TAG_GPS_LONGITUDE,"4/1,5/1,6/1");exif.setAttribute(ExifInterface.TAG_GPS_LONGITUDE_REF,"E");exif.saveAttributes();

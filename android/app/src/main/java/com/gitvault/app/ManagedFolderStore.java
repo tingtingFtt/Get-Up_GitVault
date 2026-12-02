@@ -1,4 +1,5 @@
 package com.gitvault.app;
+import androidx.documentfile.provider.ManagedDocumentListing;
 
 import android.content.Context;
 import android.net.Uri;
@@ -93,7 +94,7 @@ final class ManagedFolderStore {
         FolderAccess(JSONObject value,boolean create)throws Exception{names=layout(value);directory=filesDir(value,create);if(directory==null)throw new IOException("项目目录已移动或删除");}
         Map<String,DocumentFile> children(DocumentFile dir)throws IOException{
             String key=dir.getUri().toString();Map<String,DocumentFile> found=children.get(key);
-            if(found==null){found=new HashMap<>();for(DocumentFile child:dir.listFiles()){String name=child.getName();if(name==null||found.put(name,child)!=null)throw new IOException("目录提供者返回重复或无效文件名");}children.put(key,found);}return found;
+            if(found==null){found=new HashMap<>();for(DocumentFile child:ManagedDocumentListing.list(context,dir,()->check(null))){String name=child.getName();if(name==null||found.put(name,child)!=null)throw new IOException("目录提供者返回重复或无效文件名");}children.put(key,found);}return found;
         }
         DocumentFile file(String path,boolean create)throws Exception{
             ExportPath.validate(path);String[] segments=names.physical(path).split("/");DocumentFile dir=directory;
@@ -123,7 +124,7 @@ final class ManagedFolderStore {
         return new ContentDigest(hex(digest.digest()),count);
     }
     private String hash(DocumentFile doc,AtomicBoolean stop)throws Exception{return digest(doc,doc.length(),stop).sha;}
-    private void enumerate(DocumentFile dir,String prefix,Map<String,DocumentFile> files)throws Exception{if(dir==null)return;check(null);for(DocumentFile doc:dir.listFiles()){check(null);String name=doc.getName();if(name==null)throw new IOException("无法读取文件名");String path=prefix+name;ExportPath.validate(path);if(doc.isDirectory())enumerate(doc,path+"/",files);else if(doc.isFile())files.put(path,doc);}}
+    private void enumerate(DocumentFile dir,String prefix,Map<String,DocumentFile> files)throws Exception{if(dir==null)return;check(null);for(DocumentFile doc:ManagedDocumentListing.list(context,dir,()->check(null))){check(null);String name=doc.getName();if(name==null)throw new IOException("无法读取文件名");String path=prefix+name;ExportPath.validate(path);if(doc.isDirectory())enumerate(doc,path+"/",files);else if(doc.isFile())files.put(path,doc);}}
     private JSObject reference(JSONObject value,JSONObject entry,boolean dirty)throws Exception{JSObject file=new JSObject(entry.toString());file.remove("uri");file.put("content","");file.put("isBase64",true);file.put("encoding","base64");JSObject ref=new JSObject();ref.put("version",value.getString("id"));ref.put("path",entry.getString("path"));ref.put("dirty",dirty);ref.put("added",entry.optBoolean("added"));file.put("nativeRef",ref);return file;}
     private Map<String,JSONObject> registered(JSONObject value)throws Exception{Map<String,JSONObject> result=new LinkedHashMap<>();JSONObject files=value.getJSONObject("files");for(Iterator<String> it=files.keys();it.hasNext();){String path=it.next();result.put(path,files.getJSONObject(path));}return result;}
     private JSObject inspect(JSONObject value,Map<String,JSONObject> baseline,boolean includeExtras,AtomicBoolean stop)throws Exception{
